@@ -1,8 +1,67 @@
 # RetroCap
 
-Lean, Windows-first **Bitwig Studio** retrospective Audio + MIDI circular recorder, instant power-of-2 beat/bar repeater (`1/64` beat .. `64` bars × `Beats 1–8`), and **Patchbay (BML)** Clip Launcher bridge.
+A lean, zero-dependency native C++20 **CLAP** retrospective Audio + MIDI circular looper for **Windows** and **Linux**.
 
-- **CLAP plugin (`RetroCap.clap`):** Pure C++20 + header-only `free-audio/clap` (MIT) + Direct2D / DirectWrite (zero JUCE).
-- **Bitwig Patchbay mod (`bitwig-retrocap`):** Targets Bitwig Studio 6.1.10 + Patchbay BML `0.36.0-dev.17` for single-keystroke / MIDI-command 1, 2, or 4 bar Clip Launcher capture and seamless active-loop transfer.
+Built with only header-only [`free-audio/clap`](https://github.com/free-audio/clap) and native platform graphics (**Direct2D / DirectWrite** on Windows, **X11 / Cairo** on Linux) — zero JUCE and zero third-party GUI frameworks.
 
-See [`docs/PLAN.md`](docs/PLAN.md) for the full architecture and phased implementation plan.
+## Features
+
+- **Pure 2-Ring Zero-Copy Architecture + 4-Bar Grace Period:** Continuously records up to **64 bars** of stereo Audio (`176 s` default, configurable up to `272 s`) and **65,536** beat-stamped MIDI events with dual-write while idle. Once triggered, both rings keep recording for `max(4 bars, 500 ms)` before freezing the capture ring safely while the live ring continues uninterrupted.
+- **Unified Power-of-2 Repeat Ladder:** 15 steps from `1/64` beat up to `64` bars (`1B`, `2B`, `4B`, `÷2`, `×2`, or click/drag the strip), multiplied by the quantised **Beats** slider (`1..8`, default `4`).
+- **Phase-Locked Bi-Directional Window Shift:** Slide the loop window backward into history or forward into the grace tail without disturbing playback timing phase.
+- **Signal-Aware Audio + MIDI Output:** Transparent unity passthrough when idle; auto-detects Audio, MIDI, or both during preview (`Auto / A / M / A+M` override + `Thru` toggle). Balanced MIDI note flushing prevents stuck notes on wrap, resize, shift, or release.
+- **Real Post-Roll Equal-Power Seam Crossfade:** Configurable `0..500 ms` crossfade using real recorded post-roll audio plus `20 ms` de-click fades on engage/resize/shift/release.
+- **Right-to-Left 64-Bar Logarithmic Waveform + MIDI Piano-Roll:** Perceptual μ-law waveform and auto-fitted newest-wins MIDI overlay with ~25% width dedicated to the most recent bar (`NOW` on the right). Visual freezes immediately at capture point.
+- **Non-Toggling Left Click:** Left-clicking length pills or the strip starts or resizes the loop without accidentally cancelling an active/frozen capture. Right-click or click **Cancel** to return to live passthrough.
+
+## Installation
+
+Download the latest archive for your platform from [Releases](https://github.com/ThrashJazzAssassin/RetroCap/releases):
+
+- **Windows (x64):** Extract `RetroCap.clap` to `%CommonProgramFiles%\CLAP\RetroCap.clap` (or your DAW's configured CLAP folder).
+- **Linux (x64):** Extract `RetroCap.clap` to `~/.clap/RetroCap.clap` (or `/usr/lib/clap/RetroCap.clap`).
+
+Rescan plugins in your CLAP host (Bitwig Studio, REAPER, etc.).
+
+## Controls
+
+| Control | Action |
+|---|---|
+| `1B` / `2B` / `4B` | Select 1, 2, or 4 bar loop ending at `NOW` |
+| `÷2` / `×2` | Halve / double active loop length on the power-of-2 ladder |
+| `Cancel` | Cancel preview and return to live passthrough |
+| `Beats: 1–8` | Reversed quantised multiplier slider (left = `8`, right = `1`, default `4`); right-click/double-click resets to `4`, wheel adjusts |
+| `Auto / A / M / A+M` | Preview routing override |
+| `Latch / Hold` | Latch preview on click, or hold-to-loop when starting from idle |
+| `Thru` | Pass live Audio & MIDI through alongside preview |
+| `15ms` | Scroll wheel adjusts post-roll seam crossfade (`0..500 ms`) |
+| Main Strip | Click/drag to select or resize loop length (never cancels an active/frozen loop) |
+| Window Shift Rail | Drag horizontally for phase-locked Window Shift; double-click/right-click resets to `0.00 bt`; wheel shifts `±0.5 bt` |
+
+## Building from Source
+
+### Windows (Visual Studio 2022 Build Tools)
+
+```powershell
+powershell -NoProfile -File scripts/fetch-deps.ps1
+powershell -NoProfile -File scripts/build.ps1
+powershell -NoProfile -File scripts/test.ps1 -Configuration Release
+```
+
+Output: `dist/RetroCap.clap`
+
+### Linux (Ubuntu / Debian)
+
+```bash
+sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libx11-dev libcairo2-dev
+bash scripts/fetch-deps.sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Output: `dist/RetroCap.clap`
+
+## License
+
+MIT — see [LICENSE](LICENSE).
