@@ -4,6 +4,7 @@
 #include "ui/LogAxis.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 
@@ -170,6 +171,57 @@ void CairoRenderer::drawPill(const UiRect& rect,
     drawTextCentered(cr_, rect, label, "Sans", 11.0, CAIRO_FONT_WEIGHT_NORMAL);
 }
 
+void CairoRenderer::drawPlayPausePill(const UiRect& rect,
+                                      bool previewActive,
+                                      bool loopPlaying,
+                                      bool hovered) noexcept {
+    const bool playing = previewActive && loopPlaying;
+    const bool activeBg = previewActive;
+
+    addRoundedRectPath(cr_, rect, 4.0);
+    if (playing) {
+        setColor(cr_, 95, 212, 138);
+        cairo_fill(cr_);
+    } else if (previewActive) {
+        setColor(cr_, 240, 175, 65);
+        cairo_fill(cr_);
+    } else {
+        if (hovered) {
+            setColor(cr_, 58, 63, 74);
+        } else {
+            setColor(cr_, 40, 44, 52);
+        }
+        cairo_fill_preserve(cr_);
+        if (hovered) {
+            setColor(cr_, 110, 118, 134);
+        } else {
+            setColor(cr_, 68, 74, 86);
+        }
+        cairo_set_line_width(cr_, 1.0);
+        cairo_stroke(cr_);
+    }
+
+    const double cx = (rect.left + rect.right) * 0.5;
+    const double cy = (rect.top + rect.bottom) * 0.5;
+    if (activeBg) {
+        setColor(cr_, 16, 18, 22);
+    } else {
+        setColor(cr_, 220, 225, 234);
+    }
+
+    if (playing) {
+        cairo_rectangle(cr_, cx - 4.5, cy - 5.0, 3.0, 10.0);
+        cairo_rectangle(cr_, cx + 1.5, cy - 5.0, 3.0, 10.0);
+        cairo_fill(cr_);
+    } else {
+        cairo_move_to(cr_, cx - 3.5, cy - 5.0);
+        cairo_line_to(cr_, cx + 5.0, cy);
+        cairo_line_to(cr_, cx - 3.5, cy + 5.0);
+        cairo_close_path(cr_);
+        cairo_fill(cr_);
+    }
+}
+
 void CairoRenderer::drawBeatsSlider(const UiRect& rect,
                                     int beatsValue,
                                     bool hovered) noexcept {
@@ -270,6 +322,19 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
                          "RetroCap", "Sans", 13.0, CAIRO_FONT_WEIGHT_BOLD);
     tx += 66.0f;
 
+    // Bitwig Link status dot next to title.
+    {
+        const double cy = layout.headerRect.bottom * 0.5;
+        if (scope.bridgeLinked) {
+            setColor(cr_, 90, 215, 130);
+        } else {
+            setColor(cr_, 85, 92, 106);
+        }
+        cairo_arc(cr_, tx + 3.0, cy, 3.5, 0.0, 2.0 * kPi);
+        cairo_fill(cr_);
+        tx += 12.0f;
+    }
+
     if (track.hasName && track.name[0] != '\0') {
         const double cy = layout.headerRect.bottom * 0.5;
         setColor(cr_, track.r, track.g, track.b);
@@ -305,6 +370,8 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
     drawPill(layout.btn4B, "4B", scope.previewActive && scope.activeStep == kStep4Bars, hoverZone == UiHitZone::Btn4B, accent);
     drawPill(layout.btnHalve, "\xC3\xB7""2", false, hoverZone == UiHitZone::BtnHalve, accent);
     drawPill(layout.btnDouble, "\xC3\x97""2", false, hoverZone == UiHitZone::BtnDouble, accent);
+    drawPlayPausePill(layout.btnPlayPause, scope.previewActive, scope.loopPlaying,
+                      hoverZone == UiHitZone::BtnPlayPause);
     drawPill(layout.btnCancel, "Cancel", false, hoverZone == UiHitZone::BtnCancel, red);
 
     drawBeatsSlider(layout.beatsSliderRect, scope.beatsMultiplier, hoverZone == UiHitZone::SliderBeats);
@@ -318,6 +385,23 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
     char xfadeText[20];
     std::snprintf(xfadeText, sizeof(xfadeText), "%.0fms", scope.crossfadeMs);
     drawPill(layout.btnXFade, xfadeText, false, hoverZone == UiHitZone::BtnXFade, accent);
+
+    const Rgba teal{ 72.0 / 255.0, 200.0 / 255.0, 168.0 / 255.0, 1.0 };
+    double commitPulse = 0.0;
+    if (scope.committing) {
+        const double tSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        commitPulse = 0.5 + 0.5 * std::sin(tSec * 2.5 * 2.0 * kPi);
+        const Rgba pulseColor{
+            (72.0 + (255.0 - 72.0) * commitPulse) / 255.0,
+            (200.0 + (180.0 - 200.0) * commitPulse) / 255.0,
+            (168.0 + (72.0 - 168.0) * commitPulse) / 255.0,
+            1.0
+        };
+        drawPill(layout.btnCommit, "Committing...", true, hoverZone == UiHitZone::BtnCommit, pulseColor);
+    } else {
+        drawPill(layout.btnCommit, "\xE2\x86\x92 Commit", scope.bridgeLinked, hoverZone == UiHitZone::BtnCommit, teal);
+    }
 
     // ---- 64-bar logarithmic strip background ----
     addRoundedRectPath(cr_, layout.stripRect, 6.0);
@@ -333,6 +417,7 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
 
     // Vertical log gridlines & labels
     const double barBeats = (scope.barBeats > 0.0) ? scope.barBeats : 4.0;
+    float minLabelLeft = layout.stripRect.right - 36.0f;
     cairo_set_line_width(cr_, 1.0);
     for (int s = 4; s < kNumLadderSteps; ++s) {
         const double b = stepBaseBeats(s, barBeats);
@@ -348,9 +433,17 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
         cairo_stroke(cr_);
 
         if (s >= 6) {
-            setColor(cr_, 120, 128, 142);
-            drawTextCentered(cr_, { gx - 22.0f, mainT + 2.0f, gx + 22.0f, mainT + 16.0f },
-                             stepLabel(s), "Monospace", 10.0, CAIRO_FONT_WEIGHT_NORMAL);
+            constexpr float halfW = 24.0f;
+            const float boxL = std::max(stripL + 2.0f, gx - halfW);
+            const float boxR = boxL + halfW * 2.0f;
+            if (boxR <= minLabelLeft) {
+                char lbl[24];
+                formatStepLabel(s, scope.beatsMultiplier, lbl, sizeof(lbl));
+                setColor(cr_, 120, 128, 142);
+                drawTextCentered(cr_, { boxL, mainT + 2.0f, boxR, mainT + 16.0f },
+                                 lbl, "Monospace", 10.0, CAIRO_FONT_WEIGHT_NORMAL);
+                minLabelLeft = boxL - 2.0f;
+            }
         }
     }
 
@@ -402,16 +495,36 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
             cairo_fill(cr_);
         }
 
-        setColor(cr_, 88, 196, 255, 0.18);
-        cairo_rectangle(cr_, lx0, mainT, std::max(0.0f, lx1 - lx0), mainH);
-        cairo_fill(cr_);
+        if (!scope.loopPlaying) {
+            setColor(cr_, 240, 175, 65, 0.12);
+            cairo_rectangle(cr_, lx0, mainT, std::max(0.0f, lx1 - lx0), mainH);
+            cairo_fill(cr_);
 
-        setColor(cr_, 88, 196, 255, 0.95);
-        cairo_set_line_width(cr_, 1.5);
-        cairo_rectangle(cr_, lx0, mainT + 0.5f, std::max(0.0f, lx1 - lx0), std::max(0.0f, mainH - 1.0f));
-        cairo_stroke(cr_);
+            setColor(cr_, 240, 175, 65, 0.75);
+            cairo_set_line_width(cr_, 1.5);
+            cairo_rectangle(cr_, lx0, mainT + 0.5f, std::max(0.0f, lx1 - lx0), std::max(0.0f, mainH - 1.0f));
+            cairo_stroke(cr_);
+        } else {
+            setColor(cr_, 88, 196, 255, 0.18);
+            cairo_rectangle(cr_, lx0, mainT, std::max(0.0f, lx1 - lx0), mainH);
+            cairo_fill(cr_);
 
-        setColor(cr_, 255, 255, 255, 0.95);
+            if (scope.committing) {
+                setColor(cr_, 72, 215, 172, 0.55 + 0.40 * commitPulse);
+                cairo_set_line_width(cr_, 2.5);
+            } else {
+                setColor(cr_, 88, 196, 255, 0.95);
+                cairo_set_line_width(cr_, 1.5);
+            }
+            cairo_rectangle(cr_, lx0, mainT + 0.5f, std::max(0.0f, lx1 - lx0), std::max(0.0f, mainH - 1.0f));
+            cairo_stroke(cr_);
+        }
+
+        if (scope.loopPlaying) {
+            setColor(cr_, 255, 255, 255, 0.95);
+        } else {
+            setColor(cr_, 240, 175, 65, 0.80);
+        }
         cairo_set_line_width(cr_, 2.0);
         cairo_move_to(cr_, phX, mainT);
         cairo_line_to(cr_, phX, mainB);
@@ -437,12 +550,17 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
     cairo_stroke(cr_);
 
     const float railMidY = (layout.shiftRailRect.top + layout.shiftRailRect.bottom) * 0.5f;
-    char shiftText[96];
+    char shiftText[128];
     if (scope.previewActive) {
-        std::snprintf(shiftText, sizeof(shiftText), "WINDOW SHIFT: %+.2f bt   |   %s  %.1f BPM",
+        char activeLbl[24];
+        formatStepLabel(scope.activeStep, scope.beatsMultiplier, activeLbl, sizeof(activeLbl));
+        const char* stateSuffix = !scope.loopPlaying ? "   |   PAUSED"
+                                : (!scope.hostPlaying ? "   |   FREE PLAY" : "");
+        std::snprintf(shiftText, sizeof(shiftText), "WINDOW SHIFT: %+.2f bt   |   %s  %.1f BPM%s",
                       scope.shiftBeats,
-                      stepLabel(scope.activeStep),
-                      scope.bpm);
+                      activeLbl,
+                      scope.bpm,
+                      stateSuffix);
     } else {
         std::snprintf(shiftText, sizeof(shiftText), "WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click/hold strip to loop",
                       scope.bpm);

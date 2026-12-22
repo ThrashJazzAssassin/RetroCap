@@ -6,6 +6,7 @@
 #include "dsp/RepeatLadder.h"
 
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 using namespace retrocap;
@@ -33,6 +34,47 @@ RC_TEST(LadderPowerOfTwoAndBeatsMultiplier) {
     RC_EXPECT_NEAR(stepLengthBeats(kStep1Bar, 99, 4.0), 8.0, 1e-12);
     RC_EXPECT_NEAR(stepLengthBeats(kStep1Bar, 0, 4.0), 1.0, 1e-12);
     RC_EXPECT_NEAR(stepLengthBeats(kStep2Bars, 3, 4.0), 6.0, 1e-12);
+
+    // Unified geometric power-of-2 ladder across all beats multipliers 1..8 and steps 0..14.
+    for (int beats = 1; beats <= 8; ++beats) {
+        const double bDouble = static_cast<double>(beats);
+        for (int s = 0; s < kNumLadderSteps; ++s) {
+            RC_EXPECT_NEAR(stepBaseBeats(s, bDouble), stepLengthBeats(s, beats, 4.0), 1e-12);
+            if (s + 1 < kNumLadderSteps) {
+                RC_EXPECT_NEAR(stepBaseBeats(s + 1, bDouble), 2.0 * stepBaseBeats(s, bDouble), 1e-12);
+            }
+        }
+    }
+
+    // Beats-aware label formatting.
+    char buf[24]{};
+    auto expectLabel = [&](int step, int beats, const char* expected) {
+        formatStepLabel(step, beats, buf, sizeof(buf));
+        RC_CHECK(std::strcmp(buf, expected) == 0);
+    };
+    expectLabel(6, 4, "1 bt");
+    expectLabel(7, 4, "2 bt");
+    expectLabel(8, 4, "1 bar");
+    expectLabel(10, 4, "4 bars");
+
+    expectLabel(6, 3, "3/4 bt");
+    expectLabel(7, 3, "3/2 bt");
+    expectLabel(8, 3, "3 bt");
+    expectLabel(9, 3, "6 bt");
+    expectLabel(10, 3, "12 bt");
+
+    expectLabel(6, 2, "1/2 bt");
+    expectLabel(7, 2, "1 bt");
+    expectLabel(8, 2, "2 bt");
+
+    expectLabel(6, 1, "1/4 bt");
+    expectLabel(7, 1, "1/2 bt");
+    expectLabel(8, 1, "1 bt");
+    expectLabel(9, 1, "2 bt");
+
+    expectLabel(6, 6, "3/2 bt");
+    expectLabel(7, 6, "3 bt");
+    expectLabel(8, 6, "6 bt");
 }
 
 RC_TEST(InternalBarPlayStartAlignment) {

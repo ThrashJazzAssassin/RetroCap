@@ -155,7 +155,7 @@ int main() {
 
     // Params
     const auto* params = static_cast<const clap_plugin_params_t*>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
-    check(params && params->count(plugin) == 13, "params count == 13");
+    check(params && params->count(plugin) == 14, "params count == 14");
     if (params) {
         char buf[64]{};
         check(params->value_to_text(plugin, 1, 10.0, buf, sizeof(buf)) && std::strcmp(buf, "4 bars") == 0,
@@ -165,6 +165,10 @@ int main() {
               "beats param default == 4.0");
         check(params->value_to_text(plugin, 2, 4.0, buf, sizeof(buf)) && std::strcmp(buf, "4 bt") == 0,
               "beats value_to_text(4) == '4 bt'");
+        check(params->value_to_text(plugin, 13, 1.0, buf, sizeof(buf)) && std::strcmp(buf, "Play") == 0,
+              "loop play value_to_text(1) == 'Play'");
+        check(params->value_to_text(plugin, 13, 0.0, buf, sizeof(buf)) && std::strcmp(buf, "Pause") == 0,
+              "loop play value_to_text(0) == 'Pause'");
     }
 
     // GUI

@@ -401,3 +401,239 @@ RC_TEST(SelectStepNeverCancelsActiveOrFrozenLoop) {
     RC_CHECK(eng.activeStep() == kStep2Bars);
     RC_CHECK(eng.audioRings().isCaptureFrozen());
 }
+
+RC_TEST(HostPausePausesLoopAndFlushesMidi) {
+    constexpr double kSr = 4800.0;
+    PreviewEngine eng;
+    PreviewParams p;
+    p.previewMode = PreviewMode::Both;
+    p.crossfadeMs = 0.0;
+    p.thru = false;
+    eng.prepare(kSr, 16.0);
+    eng.setParams(p);
+
+    TransportInfo info{ kSr, 120.0, 4, 4, true, true, 0.0 };
+    std::vector<float> inL(256, 0.3f), inR(256, 0.3f), outL(256, 0.0f), outR(256, 0.0f);
+    MidiEvent midiBuf[64]{};
+    int midiOut = 0;
+
+    // Record 1 bar (9600 frames) with a MIDI note held inside the captured window.
+    MidiEvent noteOn{ 0, 0.0, 0x90, 64, 100 };
+    eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), 256,
+                     nullptr, 0, midiBuf, 64, midiOut);
+    for (int f = 256; f < 9600; f += 256) {
+        info.songPosBeats = samplesToBeats(static_cast<double>(f), info.bpm, kSr);
+        if (f == 256) {
+            noteOn.absFrame = f;
+            noteOn.absBeat = info.songPosBeats;
+            eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), 256,
+                             &noteOn, 1, midiBuf, 64, midiOut);
+        } else {
+            eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), 256,
+                             nullptr, 0, midiBuf, 64, midiOut);
+        }
+    }
+
+    // Trigger 1-bar preview while host plays; note 64 starts playing from preview.
+    eng.triggerStep(kStep1Bar);
+    info.songPosBeats = samplesToBeats(static_cast<double>(eng.clock().totalFrames()), info.bpm, kSr);
+    eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), 256,
+                     nullptr, 0, midiBuf, 64, midiOut);
+    RC_CHECK(eng.isActive());
+    RC_CHECK(eng.isLoopPlaying());
+
+    // Pause host transport.
+    info.isPlaying = false;
+    const double pausedBeat = samplesToBeats(static_cast<double>(eng.clock().totalFrames()), info.bpm, kSr);
+    info.songPosBeats = pausedBeat;
+    std::vector<float> dryL(256, -0.4f), dryR(256, -0.4f);
+    MidiEvent liveNote{ eng.clock().totalFrames(), pausedBeat, 0x90, 72, 90 };
+    eng.processBlock(info, dryL.data(), dryR.data(), outL.data(), outR.data(), 256,
+                     &liveNote, 1, midiBuf, 64, midiOut);
+
+    RC_CHECK(eng.isActive());
+    RC_CHECK(!eng.isLoopPlaying());
+    RC_CHECK(eng.isLoopPaused());
+
+    // Held preview note 64 must be flushed with NoteOff, and live MIDI note 72 must pass through.
+    bool sawPreviewNoteOff = false;
+    bool sawLiveNotePass = false;
+    for (int i = 0; i < midiOut; ++i) {
+        if (midiBuf[i].isNoteOff() && midiBuf[i].data1 == 64) sawPreviewNoteOff = true;
+        if (midiBuf[i].isNoteOn() && midiBuf[i].data1 == 72) sawLiveNotePass = true;
+    }
+    RC_CHECK(sawPreviewNoteOff);
+    RC_CHECK(sawLiveNotePass);
+
+    // Dry audio passes through when paused.
+    RC_EXPECT_NEAR(outL[255], -0.4f, 1e-5);
+}
+
+RC_TEST(HostRestartAndSeekResyncLoopInTime) {
+    constexpr double kSr = 1000.0; // 1 beat @ 120 BPM = 500 frames; 1 bar (4 bt) = 2000 frames
+    PreviewEngine eng;
+    PreviewParams p;
+    p.crossfadeMs = 0.0;
+    p.previewMode = PreviewMode::Audio;
+    eng.prepare(kSr, 32.0);
+    eng.setParams(p);
+
+    TransportInfo info{ kSr, 120.0, 4, 4, true, true, 0.0 };
+    auto beatImpulse = [](int64_t frame) { return (frame % 500 == 0) ? 1.0f : 0.0f; };
+
+    // Record to beat 16.37 (8185 frames).
+    feedConstantBlocks(eng, info, 8185, 100, beatImpulse);
+    eng.triggerStep(kStep1Bar); // 4 beats = 2000 frames
+    feedConstantBlocks(eng, info, 200, 100, beatImpulse);
+    RC_CHECK(eng.isActive());
+    RC_CHECK(eng.isLoopPlaying());
+
+    auto runHostAtBeat = [&](double startBeat, int totalSamples, int blockSize, bool playing) {
+        std::vector<float> out;
+        out.reserve(static_cast<size_t>(totalSamples));
+        std::vector<float> zeros(blockSize, 0.0f), outL(blockSize), outR(blockSize);
+        int done = 0;
+        while (done < totalSamples) {
+            const int n = std::min(blockSize, totalSamples - done);
+            info.isPlaying = playing;
+            info.songPosBeats = startBeat + (playing ? samplesToBeats(static_cast<double>(done), info.bpm, kSr) : 0.0);
+            int midiOut = 0;
+            eng.processBlock(info, zeros.data(), zeros.data(), outL.data(), outR.data(), n,
+                             nullptr, 0, nullptr, 0, midiOut);
+            out.insert(out.end(), outL.begin(), outL.begin() + n);
+            done += n;
+        }
+        return out;
+    };
+
+    auto checkImpulsesOnIntegerBeats = [&](const std::vector<float>& out, double startBeat, int minExpected) {
+        int hits = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (out[i] > 0.5f) {
+                const double absBeat = startBeat + samplesToBeats(static_cast<double>(i), info.bpm, kSr);
+                const double frac = std::fabs(absBeat - std::round(absBeat));
+                RC_CHECK(frac < 0.005);
+                ++hits;
+            }
+        }
+        RC_CHECK(hits >= minExpected);
+    };
+
+    // Pause host for an arbitrary non-multiple frame duration (1373 frames).
+    (void)runHostAtBeat(16.77, 1373, 100, false);
+    RC_CHECK(eng.isLoopPaused());
+
+    // 1. Restart host at beat 0.0 (bar 1).
+    auto outRestart = runHostAtBeat(0.0, 2500, 100, true);
+    RC_CHECK(eng.isLoopPlaying());
+    checkImpulsesOnIntegerBeats(outRestart, 0.0, 4);
+
+    // 2. Pause & resume mid-bar at beat 21.5.
+    (void)runHostAtBeat(5.0, 777, 100, false);
+    RC_CHECK(eng.isLoopPaused());
+    auto outMidResume = runHostAtBeat(21.5, 2500, 100, true);
+    RC_CHECK(eng.isLoopPlaying());
+    checkImpulsesOnIntegerBeats(outMidResume, 21.5, 4);
+
+    // 3. Host seek/jump mid-playback from 26.5 to 5.7.
+    auto outSeek = runHostAtBeat(5.7, 2500, 100, true);
+    RC_CHECK(eng.isLoopPlaying());
+    checkImpulsesOnIntegerBeats(outSeek, 5.7, 4);
+
+    // 4. Window Shift (-1.25 beats) after pause & restart.
+    (void)runHostAtBeat(10.7, 611, 100, false);
+    eng.setShiftBeats(-1.25);
+    auto outShifted = runHostAtBeat(4.0, 2500, 100, true);
+    checkImpulsesOnIntegerBeats(outShifted, 4.0, 4);
+}
+
+RC_TEST(IndependentPlayPauseToggle) {
+    constexpr double kSr = 1000.0;
+    PreviewEngine eng;
+    PreviewParams p;
+    p.crossfadeMs = 0.0;
+    p.previewMode = PreviewMode::Audio;
+    eng.prepare(kSr, 32.0);
+    eng.setParams(p);
+
+    TransportInfo info{ kSr, 120.0, 4, 4, true, true, 0.0 };
+    auto beatImpulse = [](int64_t frame) { return (frame % 500 == 0) ? 1.0f : 0.0f; };
+
+    auto stepBlocks = [&](int totalSamples, bool playing, double startBeat, std::vector<float>* out = nullptr) {
+        std::vector<float> inL(100, 0.0f), inR(100, 0.0f), outL(100), outR(100);
+        int64_t baseF = eng.clock().totalFrames();
+        int done = 0;
+        while (done < totalSamples) {
+            const int n = std::min(100, totalSamples - done);
+            for (int i = 0; i < n; ++i) {
+                const float v = beatImpulse(baseF + done + i);
+                inL[i] = v;
+                inR[i] = v;
+            }
+            info.isPlaying = playing;
+            info.songPosBeats = startBeat + (playing ? samplesToBeats(static_cast<double>(done), info.bpm, kSr) : 0.0);
+            int midiOut = 0;
+            eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), n,
+                             nullptr, 0, nullptr, 0, midiOut);
+            if (out) {
+                out->insert(out->end(), outL.begin(), outL.begin() + n);
+            }
+            done += n;
+        }
+    };
+
+    // 1. Toggle Play from idle activates lastStep (4 bars = 8000 frames) and plays.
+    stepBlocks(8000, false, 0.0);
+    RC_CHECK(!eng.isActive());
+    eng.toggleLoopPlaying();
+    stepBlocks(200, false, 0.0);
+    RC_CHECK(eng.isActive());
+    RC_CHECK(eng.isLoopPlaying());
+
+    // 2. Pause while host is paused.
+    eng.toggleLoopPlaying();
+    stepBlocks(200, false, 0.0);
+    RC_CHECK(eng.isActive());
+    RC_CHECK(eng.isLoopPaused());
+
+    // 3. Play independently while host is still paused; then start host -> stays playing & resyncs to host beat.
+    eng.toggleLoopPlaying();
+    stepBlocks(333, false, 0.0);
+    RC_CHECK(eng.isLoopPlaying());
+    std::vector<float> resyncedOut;
+    stepBlocks(2500, true, 0.0, &resyncedOut);
+    RC_CHECK(eng.isLoopPlaying());
+    int hits = 0;
+    for (size_t i = 0; i < resyncedOut.size(); ++i) {
+        if (resyncedOut[i] > 0.5f) {
+            const double absBeat = samplesToBeats(static_cast<double>(i), info.bpm, kSr);
+            RC_CHECK(std::fabs(absBeat - std::round(absBeat)) < 0.005);
+            ++hits;
+        }
+    }
+    RC_CHECK(hits >= 4);
+
+    // 4. User pauses while host is playing -> stays paused even across host stop/start.
+    eng.toggleLoopPlaying();
+    stepBlocks(500, true, 5.0);
+    RC_CHECK(eng.isLoopPaused());
+    stepBlocks(500, false, 6.0);
+    RC_CHECK(eng.isLoopPaused());
+    stepBlocks(500, true, 0.0);
+    RC_CHECK(eng.isLoopPaused());
+
+    // 5. User clicks Play while host is playing -> resumes in time with host.
+    eng.toggleLoopPlaying();
+    std::vector<float> resumeOut;
+    stepBlocks(2500, true, 1.0, &resumeOut);
+    RC_CHECK(eng.isLoopPlaying());
+    int resumeHits = 0;
+    for (size_t i = 0; i < resumeOut.size(); ++i) {
+        if (resumeOut[i] > 0.5f) {
+            const double absBeat = 1.0 + samplesToBeats(static_cast<double>(i), info.bpm, kSr);
+            RC_CHECK(std::fabs(absBeat - std::round(absBeat)) < 0.005);
+            ++resumeHits;
+        }
+    }
+    RC_CHECK(resumeHits >= 4);
+}

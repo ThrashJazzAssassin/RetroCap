@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,24 @@
 namespace retrocap {
 
 namespace {
+
+std::atomic<uint64_t> gNextInstanceId{ 1 };
+
+int64_t monotonicNowMs() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+int packCommitArg(bool hasMargin, ExportMarginMode margin, bool hasFmt, WavFormat fmt) noexcept {
+    int packed = 0;
+    if (hasMargin) {
+        packed |= 0x100 | (static_cast<int>(margin) & 0x0F);
+    }
+    if (hasFmt) {
+        packed |= 0x200 | ((static_cast<int>(fmt) & 0x0F) << 4);
+    }
+    return packed;
+}
 
 const char* const kPluginFeatures[] = {
     CLAP_PLUGIN_FEATURE_AUDIO_EFFECT,
@@ -240,7 +259,25 @@ RetroCapPlugin::RetroCapPlugin(const clap_host_t* host)
     }
 }
 
-RetroCapPlugin::~RetroCapPlugin() = default;
+RetroCapPlugin::~RetroCapPlugin() {
+    bridge_.stop();
+    exporter_.stop();
+}
+
+BridgeInstanceMeta RetroCapPlugin::buildBridgeMeta() const noexcept {
+    BridgeInstanceMeta meta{};
+    meta.instanceId = instanceId_;
+    const TrackBadgeInfo badge = trackBadge();
+    if (badge.hasName) {
+        meta.trackName = badge.name;
+    }
+    meta.colorR = badge.r;
+    meta.colorG = badge.g;
+    meta.colorB = badge.b;
+    meta.previewActive = previewActiveAtomic_.load(std::memory_order_relaxed);
+    meta.activeStep = activeStepAtomic_.load(std::memory_order_relaxed);
+    return meta;
+}
 
 bool RetroCapPlugin::init() noexcept {
     if (host_ && host_->get_extension) {
@@ -255,6 +292,66 @@ bool RetroCapPlugin::init() noexcept {
 #endif
     }
     queryTrackInfo();
+
+    const uint64_t idNum = gNextInstanceId.fetch_add(1, std::memory_order_relaxed);
+    char idBuf[64];
+    std::snprintf(idBuf, sizeof(idBuf), "retrocap-%llu-%lld",
+                  static_cast<unsigned long long>(idNum),
+                  static_cast<long long>(monotonicNowMs()));
+    instanceId_ = idBuf;
+
+    exporter_.start(
+        CaptureExporter::defaultExportDirectory(),
+        [this]() {
+            exportUnpinPending_.store(true, std::memory_order_release);
+        },
+        [this](const ExportResult& result) {
+            if (result.success && bridge_.isLinked()) {
+                const BridgePushClipResponse resp = bridge_.pushClip(result, buildBridgeMeta());
+                if (resp.ok && resp.releaseNow) {
+                    pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
+                } else if (resp.ok && resp.hasLaunchBeat) {
+                    pushUiCommand({ UiCommandType::ScheduleRelease, 0, 0, resp.launchBeat });
+                }
+            }
+            if (result.success) {
+                commitFeedbackUntilMs_.store(monotonicNowMs() + 350, std::memory_order_release);
+            }
+            committing_.store(false, std::memory_order_release);
+        });
+
+    BridgeCallbacks cbs{};
+    cbs.onTrigger = [this](const BridgeTriggerCommand& cmd) {
+        if (cmd.hasBeats) {
+            pushUiCommand({ UiCommandType::SetParamValue, kParamBeats, 0, static_cast<double>(cmd.beats) });
+        }
+        if (cmd.toggleLast) {
+            pushUiCommand({ UiCommandType::ToggleLastStep, 0, 0, 0.0 });
+        } else if (cmd.hasDelta) {
+            pushUiCommand({ UiCommandType::StepDelta, 0, cmd.delta, 0.0 });
+        } else if (cmd.hasStep) {
+            pushUiCommand({ cmd.selectOnly ? UiCommandType::SelectStep : UiCommandType::TriggerStep,
+                            kParamDivision, cmd.step, 0.0 });
+        }
+    };
+    cbs.onCancel = [this]() {
+        pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
+    };
+    cbs.onCommit = [this](const BridgeCommitCommand& cmd) {
+        const int packed = packCommitArg(cmd.hasMarginMode, cmd.marginMode, cmd.hasWavFormat, cmd.wavFormat);
+        pushUiCommand({ UiCommandType::Commit, kParamCommitTrigger, packed, 1.0 });
+    };
+    cbs.onRelease = [this](const BridgeReleaseCommand& cmd) {
+        if (cmd.releaseNow) {
+            pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
+        } else if (cmd.hasAtBeat) {
+            pushUiCommand({ UiCommandType::ScheduleRelease, 0, 0, cmd.atBeat });
+        }
+    };
+    cbs.getStatus = [this]() {
+        return buildBridgeMeta();
+    };
+    (void)bridge_.start(BridgeConfig{}, std::move(cbs));
     return true;
 }
 
@@ -314,11 +411,16 @@ bool RetroCapPlugin::activate(double sampleRate, uint32_t, uint32_t) noexcept {
     outMidiScratch_.assign(kMaxScratchMidi, MidiEvent{});
     isActive_ = true;
     prevPreviewActive_ = false;
+    prevLoopPlaying_ = false;
     publishScopeIfDue(0, true);
     return true;
 }
 
 void RetroCapPlugin::deactivate() noexcept {
+    exporter_.waitForIdle();
+    if (exportUnpinPending_.exchange(false, std::memory_order_acq_rel)) {
+        engine_.unpinExport();
+    }
     isActive_ = false;
 }
 
@@ -328,6 +430,7 @@ void RetroCapPlugin::stopProcessing() noexcept {}
 void RetroCapPlugin::reset() noexcept {
     engine_.reset();
     prevPreviewActive_ = false;
+    prevLoopPlaying_ = false;
     publishScopeIfDue(0, true);
 }
 
@@ -382,7 +485,10 @@ bool RetroCapPlugin::notePortsGet(uint32_t index, bool isInput, clap_note_port_i
 
 uint32_t RetroCapPlugin::tailGet() const noexcept { return UINT32_MAX; }
 
-void RetroCapPlugin::trackInfoChanged() noexcept { queryTrackInfo(); }
+void RetroCapPlugin::trackInfoChanged() noexcept {
+    queryTrackInfo();
+    bridge_.notifyMetaChanged();
+}
 
 uint32_t RetroCapPlugin::paramsCount() const noexcept { return kParamCount; }
 
@@ -411,6 +517,14 @@ bool RetroCapPlugin::paramsGetValue(clap_id paramId, double* outValue) const noe
 }
 
 bool RetroCapPlugin::paramsValueToText(clap_id paramId, double value, char* buf, uint32_t cap) const noexcept {
+    if (paramId == kParamDivision) {
+        if (!buf || cap == 0) {
+            return false;
+        }
+        const int beats = static_cast<int>(paramValues_[kParamBeats].load(std::memory_order_relaxed));
+        formatStepLabel(static_cast<int>(clampParamValue(kParamDivision, value)), beats, buf, cap);
+        return true;
+    }
     return formatParamValue(paramId, value, buf, cap);
 }
 
@@ -478,6 +592,16 @@ void RetroCapPlugin::applyParamValue(clap_id paramId,
         }
     } else if (paramId == kParamShiftBeats) {
         engine_.setShiftBeats(clamped);
+    } else if (paramId == kParamLoopPlaying) {
+        engine_.setLoopPlaying(clamped >= 0.5);
+    } else if (paramId == kParamCommitTrigger) {
+        if (clamped >= 0.5) {
+            commitRequestedThisBlock_ = true;
+            paramValues_[kParamCommitTrigger].store(0.0, std::memory_order_relaxed);
+            if (!engine_.isActive()) {
+                engine_.selectStep(engine_.lastStep());
+            }
+        }
     } else {
         syncEngineParams();
     }
@@ -539,6 +663,44 @@ void RetroCapPlugin::drainUiCommands(const clap_output_events_t* outEvents) noex
                 applyParamValue(cmd.paramId, cmd.doubleArg, false, outEvents);
                 break;
             }
+            case UiCommandType::Commit: {
+                if ((cmd.intArg & 0x100) != 0) {
+                    const int m = std::clamp(cmd.intArg & 0x0F, 0, 2);
+                    pendingCommitMargin_ = static_cast<ExportMarginMode>(m);
+                }
+                if ((cmd.intArg & 0x200) != 0) {
+                    const int f = std::clamp((cmd.intArg >> 4) & 0x0F, 0, 1);
+                    pendingCommitWavFormat_ = static_cast<WavFormat>(f);
+                }
+                commitRequestedThisBlock_ = true;
+                if (!engine_.isActive()) {
+                    const int step = engine_.lastStep();
+                    engine_.selectStep(step);
+                    paramValues_[kParamDivision].store(static_cast<double>(step), std::memory_order_relaxed);
+                    paramValues_[kParamPreviewActive].store(1.0, std::memory_order_relaxed);
+                    emitParamEvent(kParamDivision, static_cast<double>(step), outEvents);
+                    emitParamEvent(kParamPreviewActive, 1.0, outEvents);
+                }
+                break;
+            }
+            case UiCommandType::ScheduleRelease: {
+                engine_.scheduleReleaseAtBeat(cmd.doubleArg);
+                break;
+            }
+            case UiCommandType::ToggleLastStep: {
+                const int step = engine_.lastStep();
+                const bool wasSameActive = engine_.isActive() && engine_.activeStep() == step;
+                engine_.toggleLastStep();
+                paramValues_[kParamDivision].store(static_cast<double>(step), std::memory_order_relaxed);
+                paramValues_[kParamPreviewActive].store(wasSameActive ? 0.0 : 1.0, std::memory_order_relaxed);
+                emitParamEvent(kParamDivision, static_cast<double>(step), outEvents);
+                emitParamEvent(kParamPreviewActive, wasSameActive ? 0.0 : 1.0, outEvents);
+                break;
+            }
+            case UiCommandType::TogglePlayPause: {
+                engine_.toggleLoopPlaying();
+                break;
+            }
         }
     }
 }
@@ -560,22 +722,108 @@ void RetroCapPlugin::paramsFlush(const clap_input_events_t* in, const clap_outpu
     drainUiCommands(out);
 }
 
+void RetroCapPlugin::maybeStartCommitExport() noexcept {
+    if (!commitRequestedThisBlock_) {
+        return;
+    }
+    commitRequestedThisBlock_ = false;
+    if (committing_.load(std::memory_order_acquire) || !engine_.isActive()) {
+        return;
+    }
+
+    const CaptureExportBounds bounds = engine_.currentCaptureBounds();
+    if (!bounds.valid) {
+        return;
+    }
+
+    const AudioRingBuffer& ar = engine_.pinAudioForExport();
+    const MidiRingBuffer& mr = engine_.pinMidiForExport();
+
+    const int64_t loopEnd = bounds.loopStartFrame + bounds.loopLengthFrames;
+    bool exportAudio = false;
+    bool exportMidi = false;
+    switch (engine_.params().previewMode) {
+        case PreviewMode::Audio:
+            exportAudio = true;
+            break;
+        case PreviewMode::Midi:
+            exportMidi = true;
+            break;
+        case PreviewMode::Both:
+            exportAudio = true;
+            exportMidi = true;
+            break;
+        case PreviewMode::Auto:
+        default: {
+            const bool hasMidi = mr.hasEventsInFrameRange(bounds.loopStartFrame, loopEnd);
+            const bool hasAudio = ar.peakInRange(bounds.loopStartFrame, loopEnd) > 1e-5f;
+            if (hasMidi && hasAudio) {
+                exportAudio = true;
+                exportMidi = true;
+            } else if (hasMidi) {
+                exportMidi = true;
+            } else {
+                exportAudio = true;
+            }
+            break;
+        }
+    }
+
+    ExportJob job{};
+    job.audioRing = &ar;
+    job.midiRing = &mr;
+    job.bounds = bounds;
+    job.sampleRate = sampleRate_;
+    job.bpm = engine_.clock().bpm();
+    job.timeSigNum = engine_.clock().timeSigNum();
+    job.timeSigDen = engine_.clock().timeSigDen();
+    job.barBeats = engine_.clock().barBeats();
+    job.exportAudio = exportAudio;
+    job.exportMidi = exportMidi;
+    job.marginMode = pendingCommitMargin_;
+    job.wavFormat = pendingCommitWavFormat_;
+    job.hostPlaying = engine_.clock().isPlaying();
+    job.hostBeat = engine_.clock().hostBeatAtSample(0);
+    job.commitId = commitSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    committing_.store(true, std::memory_order_release);
+    if (!exporter_.submitFromAudioThread(job)) {
+        engine_.unpinExport();
+        committing_.store(false, std::memory_order_release);
+    }
+}
+
 void RetroCapPlugin::publishScopeIfDue(uint32_t framesCount, bool forcePublish) noexcept {
     scopeAccumSamples_ += framesCount;
     const bool activeNow = engine_.isActive();
-    if (!forcePublish && activeNow == prevPreviewActive_ && scopeAccumSamples_ < scopeIntervalSamples_) {
+    const bool loopPlayingNow = engine_.isLoopPlaying();
+    previewActiveAtomic_.store(activeNow, std::memory_order_relaxed);
+    activeStepAtomic_.store(engine_.activeStep(), std::memory_order_relaxed);
+    const bool committingNow = committing_.load(std::memory_order_relaxed) ||
+                               engine_.hasScheduledRelease() ||
+                               (monotonicNowMs() < commitFeedbackUntilMs_.load(std::memory_order_relaxed));
+    if (!forcePublish && activeNow == prevPreviewActive_ && loopPlayingNow == prevLoopPlaying_ &&
+        !committingNow && scopeAccumSamples_ < scopeIntervalSamples_) {
         return;
     }
     prevPreviewActive_ = activeNow;
+    prevLoopPlaying_ = loopPlayingNow;
     scopeAccumSamples_ = 0;
     const bool latch = paramValues_[kParamLatchMode].load(std::memory_order_relaxed) >= 0.5;
-    buildLogScopeSnapshot(engine_, latch, scopeBuffer_.writeBuffer());
+    LogScopeSnapshot& snap = scopeBuffer_.writeBuffer();
+    buildLogScopeSnapshot(engine_, latch, snap);
+    snap.bridgeLinked = bridge_.isLinked();
+    snap.committing = committingNow;
     scopeBuffer_.publish();
 }
 
 clap_process_status RetroCapPlugin::process(const clap_process_t* proc) noexcept {
     if (!proc || !isActive_) {
         return CLAP_PROCESS_CONTINUE;
+    }
+
+    if (exportUnpinPending_.exchange(false, std::memory_order_acq_rel)) {
+        engine_.unpinExport();
     }
 
     drainUiCommands(proc->out_events);
@@ -680,7 +928,25 @@ clap_process_status RetroCapPlugin::process(const clap_process_t* proc) noexcept
                          outMidiScratch_.data(), static_cast<int>(outMidiScratch_.size()),
                          numOutMidi);
 
-    // 4. Emit outgoing CLAP note / MIDI events (clamped to valid sample offset order).
+    // 3b. Sync transport/loop state back to host params on change only.
+    {
+        auto syncParamIfChanged = [&](clap_id id, double newVal) {
+            const double prev = paramValues_[id].exchange(newVal, std::memory_order_relaxed);
+            if (prev != newVal) {
+                emitParamEvent(id, newVal, proc->out_events);
+            }
+        };
+        syncParamIfChanged(kParamLoopPlaying, engine_.isLoopPlaying() ? 1.0 : 0.0);
+        syncParamIfChanged(kParamPreviewActive, engine_.isActive() ? 1.0 : 0.0);
+        if (engine_.isActive()) {
+            syncParamIfChanged(kParamDivision, static_cast<double>(engine_.activeStep()));
+        }
+    }
+
+    // 4. Maybe pin & dispatch zero-copy background Commit export (after processBlock captures current state).
+    maybeStartCommitExport();
+
+    // 5. Emit outgoing CLAP note / MIDI events (clamped to valid sample offset order).
     if (proc->out_events && proc->out_events->try_push && numOutMidi > 0) {
         const uint32_t maxOffset = (proc->frames_count > 0) ? (proc->frames_count - 1) : 0;
         for (int i = 0; i < numOutMidi; ++i) {
@@ -785,6 +1051,7 @@ bool RetroCapPlugin::stateLoad(const clap_istream_t* stream) noexcept {
 
     // Explicitly suppress phantom captures on project reload.
     paramValues_[kParamPreviewActive].store(0.0, std::memory_order_relaxed);
+    paramValues_[kParamLoopPlaying].store(0.0, std::memory_order_relaxed);
     paramValues_[kParamCommitTrigger].store(0.0, std::memory_order_relaxed);
     if (engine_.isActive()) {
         engine_.cancelPreview();

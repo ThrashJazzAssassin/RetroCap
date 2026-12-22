@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dsp/RepeatLadder.h"
+
 #include <atomic>
 #include <cstdint>
 
@@ -34,13 +36,17 @@ struct LogScopeSnapshot {
     double crossfadeMs = 15.0;
 
     bool previewActive = false;
+    bool loopPlaying = false;
+    bool hostPlaying = false;
     bool captureFrozen = false;
     bool previewingAudio = false;
     bool previewingMidi = false;
     bool thru = false;
     bool latchMode = true;
+    bool bridgeLinked = false;
+    bool committing = false;
     int activeStep = -1;
-    int beatsMultiplier = 1;
+    int beatsMultiplier = kDefaultBeatsMultiplier;
     int previewMode = 0;
 };
 

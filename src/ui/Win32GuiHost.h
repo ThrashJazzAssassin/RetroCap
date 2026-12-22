@@ -20,9 +20,9 @@ class RetroCapPlugin;
 
 class Win32GuiHost {
 public:
-    static constexpr uint32_t kDefaultWidth = 860;
+    static constexpr uint32_t kDefaultWidth = 960;
     static constexpr uint32_t kDefaultHeight = 260;
-    static constexpr uint32_t kMinWidth = 620;
+    static constexpr uint32_t kMinWidth = 660;
     static constexpr uint32_t kMinHeight = 180;
 
     explicit Win32GuiHost(RetroCapPlugin* plugin);

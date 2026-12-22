@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
 
 namespace retrocap {
 
@@ -21,26 +23,15 @@ inline int clampBeatsMultiplier(int beats) {
     return std::clamp(beats, 1, 8);
 }
 
-// Steps 0..7: 1/64, 1/32, 1/16, 1/8, 1/4, 1/2, 1, 2 beats
-// Steps 8..14: 1, 2, 4, 8, 16, 32, 64 bars (scaled by barBeats)
+// Pure power-of-2 geometric ladder across all 15 steps relative to barBeats (step 8 = 1 * barBeats).
 inline double stepBaseBeats(int step, double barBeats) {
-    static constexpr std::array<double, 8> kBeatValues = {
-        1.0 / 64.0, 1.0 / 32.0, 1.0 / 16.0, 1.0 / 8.0,
-        1.0 / 4.0,  1.0 / 2.0,  1.0,        2.0
-    };
-    const int s = clampLadderStep(step);
-    if (s < 8) {
-        return kBeatValues[static_cast<size_t>(s)];
-    }
-    const double safeBarBeats = (barBeats > 0.0) ? barBeats : 4.0;
-    const int barPow = 1 << (s - 8); // 1, 2, 4, 8, 16, 32, 64
-    return static_cast<double>(barPow) * safeBarBeats;
+    const double safeBarBeats = (barBeats > 0.0) ? barBeats : static_cast<double>(kDefaultBeatsMultiplier);
+    return std::ldexp(1.0, clampLadderStep(step) - kStep1Bar) * safeBarBeats;
 }
 
 inline double stepLengthBeats(int step, int beatsMultiplier, double barBeats) {
     (void)barBeats;
-    return std::ldexp(1.0, clampLadderStep(step) - kStep1Bar) *
-           static_cast<double>(clampBeatsMultiplier(beatsMultiplier));
+    return stepBaseBeats(step, static_cast<double>(clampBeatsMultiplier(beatsMultiplier)));
 }
 
 inline const char* stepLabel(int step) {
@@ -49,6 +40,34 @@ inline const char* stepLabel(int step) {
         "1 bar", "2 bars", "4 bars", "8 bars", "16 bars", "32 bars", "64 bars"
     };
     return kLabels[static_cast<size_t>(clampLadderStep(step))];
+}
+
+inline void formatStepLabel(int step, int beatsMultiplier, char* buf, size_t cap) noexcept {
+    if (!buf || cap == 0) {
+        return;
+    }
+    const int s = clampLadderStep(step);
+    const int beats = clampBeatsMultiplier(beatsMultiplier);
+    if (beats == kDefaultBeatsMultiplier) {
+        std::snprintf(buf, cap, "%s", stepLabel(s));
+        return;
+    }
+    if (s >= kStep1Bar) {
+        const int totalBeats = beats << (s - kStep1Bar);
+        std::snprintf(buf, cap, "%d bt", totalBeats);
+        return;
+    }
+    int num = beats;
+    int den = 1 << (kStep1Bar - s);
+    while ((num & 1) == 0 && den > 1) {
+        num >>= 1;
+        den >>= 1;
+    }
+    if (den == 1) {
+        std::snprintf(buf, cap, "%d bt", num);
+    } else {
+        std::snprintf(buf, cap, "%d/%d bt", num, den);
+    }
 }
 
 } // namespace retrocap

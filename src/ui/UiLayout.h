@@ -25,18 +25,20 @@ enum class UiHitZone : int {
     Btn4B,
     BtnHalve,
     BtnDouble,
+    BtnPlayPause,
     BtnCancel,
     SliderBeats,
     BtnMode,
     BtnLatch,
     BtnThru,
     BtnXFade,
+    BtnCommit,
     StripMain,
     StripShiftRail
 };
 
 struct UiLayout {
-    float width = 860.0f;
+    float width = 960.0f;
     float height = 260.0f;
     UiRect headerRect{};
     UiRect stripRect{};
@@ -48,12 +50,14 @@ struct UiLayout {
     UiRect btn4B{};
     UiRect btnHalve{};
     UiRect btnDouble{};
+    UiRect btnPlayPause{};
     UiRect btnCancel{};
     UiRect beatsSliderRect{};
     UiRect btnMode{};
     UiRect btnLatch{};
     UiRect btnThru{};
     UiRect btnXFade{};
+    UiRect btnCommit{};
 };
 
 inline UiLayout computeUiLayout(float dipW, float dipH) noexcept {
@@ -83,6 +87,8 @@ inline UiLayout computeUiLayout(float dipW, float dipH) noexcept {
         return r;
     };
 
+    l.btnCommit       = pushRight(78.0f);
+    rx -= 4.0f;
     l.btnXFade        = pushRight(54.0f);
     l.btnThru         = pushRight(42.0f);
     l.btnLatch        = pushRight(46.0f);
@@ -90,6 +96,7 @@ inline UiLayout computeUiLayout(float dipW, float dipH) noexcept {
     l.beatsSliderRect = pushRight(116.0f);
     rx -= 8.0f;
     l.btnCancel       = pushRight(50.0f);
+    l.btnPlayPause    = pushRight(34.0f);
     l.btnDouble       = pushRight(30.0f);
     l.btnHalve        = pushRight(30.0f);
     l.btn4B           = pushRight(32.0f);
@@ -105,12 +112,14 @@ inline UiHitZone hitTestUiLayout(const UiLayout& layout, float dipX, float dipY)
     if (pointInRect(layout.btn4B, dipX, dipY)) return UiHitZone::Btn4B;
     if (pointInRect(layout.btnHalve, dipX, dipY)) return UiHitZone::BtnHalve;
     if (pointInRect(layout.btnDouble, dipX, dipY)) return UiHitZone::BtnDouble;
+    if (pointInRect(layout.btnPlayPause, dipX, dipY)) return UiHitZone::BtnPlayPause;
     if (pointInRect(layout.btnCancel, dipX, dipY)) return UiHitZone::BtnCancel;
     if (pointInRect(layout.beatsSliderRect, dipX, dipY)) return UiHitZone::SliderBeats;
     if (pointInRect(layout.btnMode, dipX, dipY)) return UiHitZone::BtnMode;
     if (pointInRect(layout.btnLatch, dipX, dipY)) return UiHitZone::BtnLatch;
     if (pointInRect(layout.btnThru, dipX, dipY)) return UiHitZone::BtnThru;
     if (pointInRect(layout.btnXFade, dipX, dipY)) return UiHitZone::BtnXFade;
+    if (pointInRect(layout.btnCommit, dipX, dipY)) return UiHitZone::BtnCommit;
     if (pointInRect(layout.mainZoneRect, dipX, dipY)) return UiHitZone::StripMain;
     if (pointInRect(layout.shiftRailRect, dipX, dipY)) return UiHitZone::StripShiftRail;
     return UiHitZone::None;

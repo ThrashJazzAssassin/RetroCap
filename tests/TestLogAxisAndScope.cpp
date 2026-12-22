@@ -30,10 +30,28 @@ RC_TEST(LogAxisInvertibilityAndLadderSteps) {
         RC_EXPECT_NEAR(1.0 - ageToNormX(barBeats, barBeats), 0.25, 0.01);
     }
 
-    // Exact ladder step round-trip for steps 0..14.
-    for (int s = 0; s < kNumLadderSteps; ++s) {
-        const double b = stepBaseBeats(s, 4.0);
-        RC_CHECK(ageToNearestStep(b, 4.0) == s);
+    // Exact ladder step round-trip, monotonicity, pixel hit-test, and spacing for beats 1..8.
+    for (int beats = 1; beats <= 8; ++beats) {
+        const double barBeats = static_cast<double>(beats);
+        double prevNorm = 2.0;
+        float prevLabeledX = 10000.0f;
+        for (int s = 0; s < kNumLadderSteps; ++s) {
+            const double b = stepBaseBeats(s, barBeats);
+            const double u = ageToNormX(b, barBeats);
+            RC_CHECK(u < prevNorm);
+            prevNorm = u;
+
+            RC_CHECK(ageToNearestStep(b, barBeats) == s);
+
+            const float px = ageToPixelX(stepLengthBeats(s, beats, 4.0), barBeats, 8.0f, 904.0f);
+            const double backAge = pixelXToAge(px, barBeats, 8.0f, 904.0f);
+            RC_CHECK(ageToNearestStep(backAge, barBeats) == s);
+
+            if (s >= 6) {
+                RC_CHECK(prevLabeledX - px >= 40.0f);
+                prevLabeledX = px;
+            }
+        }
     }
 }
 

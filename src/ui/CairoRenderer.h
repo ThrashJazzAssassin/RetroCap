@@ -39,6 +39,10 @@ private:
                   bool active,
                   bool hovered,
                   Rgba activeColor) noexcept;
+    void drawPlayPausePill(const UiRect& rect,
+                           bool previewActive,
+                           bool loopPlaying,
+                           bool hovered) noexcept;
     void drawBeatsSlider(const UiRect& rect,
                          int beatsValue,
                          bool hovered) noexcept;

@@ -1,10 +1,12 @@
 #pragma once
 
+#include "bridge/BitwigBridgeClient.h"
 #include "clap/clap.h"
 #include "clap/ParamIds.h"
 #include "dsp/LogScope.h"
 #include "dsp/PreviewEngine.h"
 #include "dsp/SpscQueue.h"
+#include "io/CaptureExporter.h"
 
 #include <atomic>
 #include <cstdint>
@@ -31,7 +33,11 @@ enum class UiCommandType : uint8_t {
     Cancel = 2,
     SetShiftBeats = 3,
     SetParamValue = 4,
-    SelectStep = 5
+    SelectStep = 5,
+    Commit = 6,
+    ScheduleRelease = 7,
+    ToggleLastStep = 8,
+    TogglePlayPause = 9
 };
 
 struct UiCommand {
@@ -109,6 +115,8 @@ private:
     void queryTrackInfo() noexcept;
     void syncEngineParams() noexcept;
     void publishScopeIfDue(uint32_t framesCount, bool forcePublish) noexcept;
+    BridgeInstanceMeta buildBridgeMeta() const noexcept;
+    void maybeStartCommitExport() noexcept;
 
     const clap_host_t* host_ = nullptr;
     const clap_host_params_t* hostParams_ = nullptr;
@@ -125,11 +133,25 @@ private:
     std::unique_ptr<PlatformGuiHost> gui_;
 
     std::atomic<double> paramValues_[kParamCount]{};
+    std::atomic<bool> previewActiveAtomic_{ false };
+    std::atomic<int> activeStepAtomic_{ -1 };
+
+    CaptureExporter exporter_{};
+    BitwigBridgeClient bridge_{};
+    std::atomic<bool> exportUnpinPending_{ false };
+    std::atomic<bool> committing_{ false };
+    std::atomic<uint64_t> commitSeq_{ 0 };
+    std::atomic<int64_t> commitFeedbackUntilMs_{ 0 };
+    bool commitRequestedThisBlock_ = false;
+    ExportMarginMode pendingCommitMargin_ = ExportMarginMode::Full;
+    WavFormat pendingCommitWavFormat_ = WavFormat::Float32;
+    std::string instanceId_;
 
     double sampleRate_ = 48000.0;
     uint32_t scopeAccumSamples_ = 0;
     uint32_t scopeIntervalSamples_ = 800; // ~60 Hz at 48 kHz
     bool prevPreviewActive_ = false;
+    bool prevLoopPlaying_ = false;
     bool isActive_ = false;
 
     // Pre-allocated scratch buffers for zero-allocation process().

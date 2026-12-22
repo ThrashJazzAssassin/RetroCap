@@ -352,6 +352,9 @@ void X11GuiHost::onMouseDown(float dipX, float dipY, bool rightButton, unsigned 
         case UiHitZone::BtnDouble:
             plugin_->pushUiCommand({ UiCommandType::StepDelta, 0, +1, 0.0 });
             break;
+        case UiHitZone::BtnPlayPause:
+            plugin_->pushUiCommand({ UiCommandType::TogglePlayPause, kParamLoopPlaying, 0, 0.0 });
+            break;
         case UiHitZone::BtnCancel:
             plugin_->pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
             break;
@@ -375,6 +378,10 @@ void X11GuiHost::onMouseDown(float dipX, float dipY, bool rightButton, unsigned 
         case UiHitZone::BtnThru: {
             const double cur = plugin_->paramValueAtomic(kParamThru);
             plugin_->pushUiCommand({ UiCommandType::SetParamValue, kParamThru, 0, (cur >= 0.5) ? 0.0 : 1.0 });
+            break;
+        }
+        case UiHitZone::BtnCommit: {
+            plugin_->pushUiCommand({ UiCommandType::Commit, kParamCommitTrigger, 0, 1.0 });
             break;
         }
         case UiHitZone::StripMain: {

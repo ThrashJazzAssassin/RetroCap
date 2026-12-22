@@ -45,6 +45,7 @@ struct CaptureExportBounds {
     int64_t loopLengthFrames = 0;
     double loopStartBeats = 0.0;
     double loopLengthBeats = 0.0;
+    double hostLoopStartBeat = 0.0;
     double playStartBeats = 0.0;
     double playStartOffsetBeats = 0.0;
     int step = kStep4Bars;
@@ -76,6 +77,8 @@ public:
     void stepDelta(int delta);
     void toggleLastStep();
     void cancelPreview();
+    void setLoopPlaying(bool playing);
+    void toggleLoopPlaying();
 
     // Schedule quantized release back to live passthrough at the given host beat.
     void scheduleReleaseAtBeat(double launchHostBeat);
@@ -101,6 +104,8 @@ public:
 
     // State inspection for UI and tests.
     bool isActive() const noexcept { return active_; }
+    bool isLoopPlaying() const noexcept { return active_ && loopPlaying_; }
+    bool isLoopPaused() const noexcept { return active_ && !loopPlaying_; }
     int activeStep() const noexcept { return activeStep_; }
     int lastStep() const noexcept { return lastStep_; }
     double loopStartFrame() const noexcept { return static_cast<double>(loopStartFrame_); }
@@ -128,6 +133,29 @@ private:
         Select = 2,
         Cancel = 3
     };
+
+    enum class PendingPlayAction : int {
+        None = 0,
+        Play = 1,
+        Pause = 2,
+        Toggle = 3
+    };
+
+    double computeAnchorHostBeat(int64_t endFrame,
+                                 int64_t startFrame,
+                                 int64_t currentFrame,
+                                 double currentContBeat) const noexcept;
+    double hostLoopStartBeat() const noexcept;
+    double hostSyncCycleBeats() const noexcept;
+    int64_t hostSyncedOffsetFrames(double hostBeat) const noexcept;
+    void syncPlayheadToHostBeat(double hostBeat,
+                                bool onlyIfOutOfSync,
+                                bool flushAndFade,
+                                int64_t absFrame,
+                                double absContBeat,
+                                MidiEvent* outMidi,
+                                int maxOutMidi,
+                                int& outMidiCount);
 
     void applyTriggerNow(int step, int64_t currentFrame, double currentContBeat);
     void applyResizeNow(int step, int64_t currentFrame, double currentContBeat);
@@ -159,15 +187,19 @@ private:
 
     // Pending command latched from UI/bridge/test (applied at sample 0 of next block).
     PendingAction pendingAction_ = PendingAction::None;
+    PendingPlayAction pendingPlayAction_ = PendingPlayAction::None;
     int pendingStep_ = kStep4Bars;
     bool pendingMidiFlush_ = false;
 
     // Active preview state.
     bool active_ = false;
+    bool loopPlaying_ = false;
+    bool userPaused_ = false;
     int activeStep_ = -1;
     int lastStep_ = kStep4Bars;
 
     int64_t anchorLoopEndFrame_ = 0;
+    double anchorHostBeat_ = 0.0;
     int64_t loopStartFrame_ = 0;
     int64_t loopLengthFrames_ = 0;
     double loopStartBeats_ = 0.0;

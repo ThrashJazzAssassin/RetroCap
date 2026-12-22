@@ -10,6 +10,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+find_package(Threads REQUIRED)
+
 function(retrocap_set_warnings target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive- /EHsc /utf-8 /fp:precise)
@@ -41,14 +43,37 @@ target_include_directories(RetroCapDsp
 )
 retrocap_set_warnings(RetroCapDsp)
 
+add_library(RetroCapIo STATIC
+    src/io/JsonMini.h
+    src/io/WavWriter.h
+    src/io/WavWriter.cpp
+    src/io/MidiFileWriter.h
+    src/io/MidiFileWriter.cpp
+    src/io/CaptureExporter.h
+    src/io/CaptureExporter.cpp
+    src/bridge/BitwigBridgeClient.h
+    src/bridge/BitwigBridgeClient.cpp
+)
+
+target_link_libraries(RetroCapIo
+    PUBLIC
+        RetroCapDsp
+        Threads::Threads
+)
+if(WIN32)
+    target_link_libraries(RetroCapIo PUBLIC ws2_32)
+endif()
+retrocap_set_warnings(RetroCapIo)
+
 add_executable(RetroCapTests
     tests/TestMain.cpp
     tests/TestClockAndLadder.cpp
     tests/TestAudioAndMidiPreview.cpp
     tests/TestLogAxisAndScope.cpp
+    tests/TestExportersAndBridge.cpp
 )
 
-target_link_libraries(RetroCapTests PRIVATE RetroCapDsp)
+target_link_libraries(RetroCapTests PRIVATE RetroCapIo)
 retrocap_set_warnings(RetroCapTests)
 
 enable_testing()
@@ -104,7 +129,7 @@ if(EXISTS "${CLAP_INCLUDE_DIR}/clap/clap.h")
         ${CLAP_INCLUDE_DIR}
     )
 
-    target_link_libraries(RetroCap PRIVATE RetroCapDsp)
+    target_link_libraries(RetroCap PRIVATE RetroCapIo)
     if(WIN32)
         target_link_libraries(RetroCap PRIVATE
             d2d1

@@ -25,11 +25,15 @@ void PreviewEngine::reset() {
     midiRings_.resetMetadata();
 
     pendingAction_ = PendingAction::None;
+    pendingPlayAction_ = PendingPlayAction::None;
     pendingMidiFlush_ = false;
     active_ = false;
+    loopPlaying_ = false;
+    userPaused_ = false;
     activeStep_ = -1;
     lastStep_ = kStep4Bars;
     anchorLoopEndFrame_ = 0;
+    anchorHostBeat_ = 0.0;
     loopStartFrame_ = 0;
     loopLengthFrames_ = 0;
     loopStartBeats_ = 0.0;
@@ -113,6 +117,93 @@ void PreviewEngine::cancelPreview() {
     pendingAction_ = PendingAction::Cancel;
 }
 
+void PreviewEngine::setLoopPlaying(bool playing) {
+    pendingPlayAction_ = playing ? PendingPlayAction::Play : PendingPlayAction::Pause;
+}
+
+void PreviewEngine::toggleLoopPlaying() {
+    pendingPlayAction_ = PendingPlayAction::Toggle;
+}
+
+double PreviewEngine::computeAnchorHostBeat(int64_t endFrame,
+                                            int64_t startFrame,
+                                            int64_t currentFrame,
+                                            double currentContBeat) const noexcept {
+    if (clock_.hasBeatPos()) {
+        if (clock_.isPlaying()) {
+            return clock_.hostBeatAtSample(0) + samplesToBeats(
+                static_cast<double>(endFrame - currentFrame), clock_.bpm(), sampleRate_);
+        }
+        if (clock_.hasLastPlayingPos() && clock_.lastPlayingFrame() >= startFrame) {
+            return clock_.lastPlayingHostBeat() + samplesToBeats(
+                static_cast<double>(endFrame - clock_.lastPlayingFrame()), clock_.bpm(), sampleRate_);
+        }
+        return samplesToBeats(static_cast<double>(endFrame - startFrame), clock_.bpm(), sampleRate_);
+    }
+    return currentContBeat + samplesToBeats(
+        static_cast<double>(endFrame - currentFrame), clock_.bpm(), sampleRate_);
+}
+
+double PreviewEngine::hostLoopStartBeat() const noexcept {
+    return anchorHostBeat_ - samplesToBeats(
+        static_cast<double>(anchorLoopEndFrame_ - loopStartFrame_), clock_.bpm(), sampleRate_);
+}
+
+double PreviewEngine::hostSyncCycleBeats() const noexcept {
+    const int64_t maxLen = std::max<int64_t>(1, audioRings_.capacityFrames() - 1);
+    if (activeStep_ >= 0 && loopLengthFrames_ < maxLen) {
+        return stepLengthBeats(activeStep_, params_.beatsMultiplier, clock_.barBeats());
+    }
+    return loopLengthBeats_;
+}
+
+int64_t PreviewEngine::hostSyncedOffsetFrames(double hostBeat) const noexcept {
+    if (loopLengthFrames_ <= 0) {
+        return 0;
+    }
+    const double cycleBeats = hostSyncCycleBeats();
+    if (cycleBeats <= 1e-12) {
+        return 0;
+    }
+    const double deltaBeats = hostBeat - hostLoopStartBeat();
+    double phaseBeats = std::fmod(deltaBeats, cycleBeats);
+    if (phaseBeats < 0.0) {
+        phaseBeats += cycleBeats;
+    }
+    const int64_t offset = static_cast<int64_t>(std::llround(
+        (phaseBeats / cycleBeats) * static_cast<double>(loopLengthFrames_)));
+    return wrapIndex(offset, loopLengthFrames_);
+}
+
+void PreviewEngine::syncPlayheadToHostBeat(double hostBeat,
+                                           bool onlyIfOutOfSync,
+                                           bool flushAndFade,
+                                           int64_t absFrame,
+                                           double absContBeat,
+                                           MidiEvent* outMidi,
+                                           int maxOutMidi,
+                                           int& outMidiCount) {
+    if (loopLengthFrames_ <= 0) {
+        return;
+    }
+    const int64_t targetOffset = hostSyncedOffsetFrames(hostBeat);
+    if (onlyIfOutOfSync) {
+        const int64_t diff = wrapIndex(targetOffset - playheadOffsetFrames_, loopLengthFrames_);
+        const int64_t circDist = std::min(diff, loopLengthFrames_ - diff);
+        if (circDist <= 2) {
+            return;
+        }
+    }
+    playheadOffsetFrames_ = targetOffset;
+    playheadFrame_ = loopStartFrame_ + playheadOffsetFrames_;
+    if (flushAndFade) {
+        if (previewingMidi_) {
+            flushNotes(previewActiveNotes_, absFrame, absContBeat, outMidi, maxOutMidi, outMidiCount);
+        }
+        startDeclickFade(lastOutL_, lastOutR_);
+    }
+}
+
 void PreviewEngine::scheduleReleaseAtBeat(double launchHostBeat) {
     if (!active_) {
         releaseScheduled_ = false;
@@ -143,8 +234,9 @@ CaptureExportBounds PreviewEngine::currentCaptureBounds() const noexcept {
     b.loopLengthFrames = loopLengthFrames_;
     b.loopStartBeats = loopStartBeats_;
     b.loopLengthBeats = loopLengthBeats_;
-    b.playStartBeats = computeInternalBarPlayStart(loopStartBeats_, loopLengthBeats_, clock_.barBeats());
-    b.playStartOffsetBeats = b.playStartBeats - loopStartBeats_;
+    b.hostLoopStartBeat = hostLoopStartBeat();
+    b.playStartOffsetBeats = computeInternalBarPlayStartOffset(b.hostLoopStartBeat, loopLengthBeats_, clock_.barBeats());
+    b.playStartBeats = b.loopStartBeats + b.playStartOffsetBeats;
     b.step = activeStep_;
     b.valid = true;
     return b;
@@ -285,12 +377,15 @@ void PreviewEngine::updateShiftedWindow() {
     appliedShiftBeats_ = samplesToBeats(static_cast<double>(actualDelta), clock_.bpm(), sampleRate_);
     loopStartBeats_ = samplesToBeats(static_cast<double>(loopStartFrame_), clock_.bpm(), sampleRate_);
 
-    // Phase-locked shift: keep playback locked to the recording timeline modulo loopLength.
-    const int64_t nowFrame = clock_.totalFrames();
-    playheadOffsetFrames_ = wrapIndex(nowFrame - loopStartFrame_, loopLengthFrames_);
+    // Phase-locked shift: keep playback locked to the timeline modulo loopLength.
+    if (clock_.hasBeatPos() && !loopPlaying_) {
+        playheadOffsetFrames_ = hostSyncedOffsetFrames(clock_.hostBeatAtSample(0));
+    } else {
+        playheadOffsetFrames_ = wrapIndex(oldPlayhead - loopStartFrame_, loopLengthFrames_);
+    }
     playheadFrame_ = loopStartFrame_ + playheadOffsetFrames_;
 
-    if (playheadFrame_ != oldPlayhead) {
+    if (loopPlaying_ && playheadFrame_ != oldPlayhead) {
         startDeclickFade(lastOutL_, lastOutR_);
         pendingMidiFlush_ = true;
     }
@@ -320,9 +415,12 @@ void PreviewEngine::applyTriggerNow(int step, int64_t currentFrame, double curre
     midiRings_.beginCapture(startFrame, graceEnd, currentFrame);
 
     active_ = true;
+    loopPlaying_ = true;
+    userPaused_ = false;
     activeStep_ = step;
     lastStep_ = step;
     anchorLoopEndFrame_ = endFrame;
+    anchorHostBeat_ = computeAnchorHostBeat(endFrame, startFrame, currentFrame, currentContBeat);
     loopLengthFrames_ = lenFrames;
     loopStartFrame_ = startFrame;
     loopLengthBeats_ = samplesToBeats(static_cast<double>(lenFrames), clock_.bpm(), sampleRate_);
@@ -351,6 +449,7 @@ void PreviewEngine::applyResizeNow(int step, int64_t currentFrame, double curren
 
     const int64_t oldEnd = loopStartFrame_ + loopLengthFrames_;
     const int64_t oldOffset = playheadOffsetFrames_;
+    const int64_t oldPlayhead = playheadFrame_;
 
     int64_t newStart = loopStartFrame_;
     int64_t newOffset = 0;
@@ -360,7 +459,6 @@ void PreviewEngine::applyResizeNow(int step, int64_t currentFrame, double curren
         case LengthMode::Grid: {
             // Keep musical end anchor & preserve beat-synced phase locked to the timeline.
             newStart = oldEnd - newLenFrames;
-            newOffset = (newLenFrames > 0) ? wrapIndex(currentFrame - newStart, newLenFrames) : 0;
             break;
         }
         case LengthMode::End: {
@@ -370,6 +468,7 @@ void PreviewEngine::applyResizeNow(int step, int64_t currentFrame, double curren
         }
         case LengthMode::Now: {
             anchorLoopEndFrame_ = currentFrame;
+            anchorHostBeat_ = computeAnchorHostBeat(currentFrame, currentFrame - newLenFrames, currentFrame, currentContBeat);
             newStart = currentFrame - newLenFrames;
             newOffset = 0;
             break;
@@ -388,6 +487,13 @@ void PreviewEngine::applyResizeNow(int step, int64_t currentFrame, double curren
     loopStartFrame_ = newStart;
     loopLengthBeats_ = samplesToBeats(static_cast<double>(newLenFrames), clock_.bpm(), sampleRate_);
     loopStartBeats_ = samplesToBeats(static_cast<double>(loopStartFrame_), clock_.bpm(), sampleRate_);
+    if (params_.lengthMode == LengthMode::Sync || params_.lengthMode == LengthMode::Grid) {
+        if (clock_.hasBeatPos() && (clock_.isPlaying() || !loopPlaying_)) {
+            newOffset = hostSyncedOffsetFrames(clock_.hostBeatAtSample(0));
+        } else {
+            newOffset = (newLenFrames > 0) ? wrapIndex(oldPlayhead - loopStartFrame_, newLenFrames) : 0;
+        }
+    }
     playheadOffsetFrames_ = newOffset;
     playheadFrame_ = loopStartFrame_ + playheadOffsetFrames_;
 
@@ -398,7 +504,9 @@ void PreviewEngine::applyResizeNow(int step, int64_t currentFrame, double curren
     }
 
     updateSignalRouting(false);
-    startDeclickFade(lastOutL_, lastOutR_);
+    if (loopPlaying_) {
+        startDeclickFade(lastOutL_, lastOutR_);
+    }
 }
 
 void PreviewEngine::applyCancelNow(int64_t currentFrame,
@@ -410,10 +518,14 @@ void PreviewEngine::applyCancelNow(int64_t currentFrame,
     if (!active_) {
         return;
     }
+    const bool wasPlaying = loopPlaying_;
     const double beat = clock_.continuousBeatAtSample(0);
     flushNotes(previewActiveNotes_, currentFrame, beat, outMidi, maxOutMidi, outMidiCount);
 
     active_ = false;
+    loopPlaying_ = false;
+    userPaused_ = false;
+    pendingPlayAction_ = PendingPlayAction::None;
     pendingMidiFlush_ = false;
     activeStep_ = -1;
     releaseScheduled_ = false;
@@ -425,7 +537,9 @@ void PreviewEngine::applyCancelNow(int64_t currentFrame,
     audioRings_.endCapture(currentFrame);
     midiRings_.endCapture();
 
-    startDeclickFade(lastOutL_, lastOutR_);
+    if (wasPlaying) {
+        startDeclickFade(lastOutL_, lastOutR_);
+    }
 }
 
 void PreviewEngine::processBlock(const TransportInfo& info,
@@ -449,6 +563,43 @@ void PreviewEngine::processBlock(const TransportInfo& info,
     const int64_t blockStartFrame = clock_.frameAtSample(0);
     const double blockStartContBeat = clock_.continuousBeatAtSample(0);
 
+    // 0. Follow host transport edges (pause / resume / seek).
+    if (active_ && loopLengthFrames_ > 0) {
+        if (clock_.transportStopped()) {
+            if (loopPlaying_) {
+                loopPlaying_ = false;
+                if (previewingMidi_) {
+                    flushNotes(previewActiveNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                }
+                startDeclickFade(lastOutL_, lastOutR_);
+            }
+        } else if (clock_.transportStarted()) {
+            if (!userPaused_) {
+                if (!loopPlaying_) {
+                    loopPlaying_ = true;
+                    passIndex_ = 0;
+                    if (clock_.hasBeatPos()) {
+                        syncPlayheadToHostBeat(clock_.hostBeatAtSample(0), false, false,
+                                               blockStartFrame, blockStartContBeat,
+                                               outMidi, maxOutMidi, outMidiCount);
+                    }
+                    if (previewingMidi_ && !params_.thru) {
+                        flushNotes(liveHeldNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                    }
+                    startDeclickFade(lastOutL_, lastOutR_);
+                } else if (clock_.hasBeatPos()) {
+                    syncPlayheadToHostBeat(clock_.hostBeatAtSample(0), true, true,
+                                           blockStartFrame, blockStartContBeat,
+                                           outMidi, maxOutMidi, outMidiCount);
+                }
+            }
+        } else if (clock_.seekDetected() && clock_.isPlaying() && clock_.hasBeatPos() && loopPlaying_) {
+            syncPlayheadToHostBeat(clock_.hostBeatAtSample(0), true, true,
+                                   blockStartFrame, blockStartContBeat,
+                                   outMidi, maxOutMidi, outMidiCount);
+        }
+    }
+
     // 1. Handle latched trigger / cancel commands at block start (sample-accurate).
     if (pendingAction_ != PendingAction::None) {
         const PendingAction act = pendingAction_;
@@ -463,7 +614,9 @@ void PreviewEngine::processBlock(const TransportInfo& info,
                     applyCancelNow(blockStartFrame, outMidi, maxOutMidi, outMidiCount, 0);
                 }
             } else if (active_) {
-                flushNotes(previewActiveNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                if (loopPlaying_) {
+                    flushNotes(previewActiveNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                }
                 applyResizeNow(step, blockStartFrame, blockStartContBeat);
             } else {
                 // Flush any held live notes so they don't hang when preview replaces live MIDI.
@@ -478,9 +631,55 @@ void PreviewEngine::processBlock(const TransportInfo& info,
         }
     }
 
+    // 1b. Handle latched independent Play / Pause / Toggle command.
+    if (pendingPlayAction_ != PendingPlayAction::None) {
+        PendingPlayAction pa = pendingPlayAction_;
+        pendingPlayAction_ = PendingPlayAction::None;
+        if (pa == PendingPlayAction::Toggle) {
+            pa = (active_ && loopPlaying_) ? PendingPlayAction::Pause : PendingPlayAction::Play;
+        }
+        if (pa == PendingPlayAction::Play) {
+            if (!active_) {
+                if (params_.previewMode != PreviewMode::Audio && !params_.thru) {
+                    flushNotes(liveHeldNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                }
+                applyTriggerNow(lastStep_, blockStartFrame, blockStartContBeat);
+                if (previewingMidi_ && !params_.thru) {
+                    flushNotes(liveHeldNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                }
+            } else if (!loopPlaying_) {
+                loopPlaying_ = true;
+                userPaused_ = false;
+                passIndex_ = 0;
+                if (clock_.hasBeatPos() && clock_.isPlaying()) {
+                    syncPlayheadToHostBeat(clock_.hostBeatAtSample(0), false, false,
+                                           blockStartFrame, blockStartContBeat,
+                                           outMidi, maxOutMidi, outMidiCount);
+                }
+                if (previewingMidi_ && !params_.thru) {
+                    flushNotes(liveHeldNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                }
+                startDeclickFade(lastOutL_, lastOutR_);
+            } else {
+                userPaused_ = false;
+            }
+        } else if (pa == PendingPlayAction::Pause) {
+            if (active_ && loopPlaying_) {
+                loopPlaying_ = false;
+                userPaused_ = true;
+                if (previewingMidi_) {
+                    flushNotes(previewActiveNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
+                }
+                startDeclickFade(lastOutL_, lastOutR_);
+            } else if (active_) {
+                userPaused_ = true;
+            }
+        }
+    }
+
     if (pendingMidiFlush_) {
         pendingMidiFlush_ = false;
-        if (active_ && previewingMidi_) {
+        if (active_ && loopPlaying_ && previewingMidi_) {
             flushNotes(previewActiveNotes_, blockStartFrame, blockStartContBeat, outMidi, maxOutMidi, outMidiCount);
         }
     }
@@ -540,7 +739,7 @@ void PreviewEngine::processBlock(const TransportInfo& info,
         float targetL = dryL;
         float targetR = dryR;
 
-        if (active_ && loopLengthFrames_ > 0) {
+        if (active_ && loopPlaying_ && loopLengthFrames_ > 0) {
             // Emit any preview MIDI events falling on this sample.
             if (previewingMidi_) {
                 const MidiRingBuffer& capMidi = midiRings_.activeReadRing();
@@ -616,8 +815,8 @@ void PreviewEngine::processBlock(const TransportInfo& info,
         lastOutR_ = finalR;
     }
 
-    // 5. Pass through live MIDI when idle or when Thru / Audio-only is active.
-    if (!active_ || !previewingMidi_ || params_.thru) {
+    // 5. Pass through live MIDI when idle, paused, or when Thru / Audio-only is active.
+    if (!active_ || !loopPlaying_ || !previewingMidi_ || params_.thru) {
         for (int i = 0; i < numInMidi; ++i) {
             emitMidiEvent(inMidi[i], outMidi, maxOutMidi, outMidiCount);
         }

@@ -4,6 +4,7 @@
 #include "ui/LogAxis.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 
@@ -222,6 +223,54 @@ void D2DRenderer::drawPill(const D2D1_RECT_F& rect,
     }
 }
 
+void D2DRenderer::drawPlayPausePill(const D2D1_RECT_F& rect,
+                                    bool previewActive,
+                                    bool loopPlaying,
+                                    bool hovered) noexcept {
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, 4.0f, 4.0f);
+    const bool playing = previewActive && loopPlaying;
+    const bool activeBg = previewActive;
+
+    if (playing) {
+        brush_->SetColor(rgba(95, 212, 138));
+        target_->FillRoundedRectangle(rr, brush_);
+    } else if (previewActive) {
+        brush_->SetColor(rgba(240, 175, 65));
+        target_->FillRoundedRectangle(rr, brush_);
+    } else {
+        brush_->SetColor(hovered ? rgba(58, 63, 74) : rgba(40, 44, 52));
+        target_->FillRoundedRectangle(rr, brush_);
+        brush_->SetColor(hovered ? rgba(110, 118, 134) : rgba(68, 74, 86));
+        target_->DrawRoundedRectangle(rr, brush_, 1.0f);
+    }
+
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+    brush_->SetColor(activeBg ? rgba(16, 18, 22) : rgba(220, 225, 234));
+
+    if (playing) {
+        // Two crisp vertical pause bars.
+        target_->FillRectangle(D2D1::RectF(cx - 4.5f, cy - 5.0f, cx - 1.5f, cy + 5.0f), brush_);
+        target_->FillRectangle(D2D1::RectF(cx + 1.5f, cy - 5.0f, cx + 4.5f, cy + 5.0f), brush_);
+    } else if (d2dFactory_) {
+        // Crisp 3-point play triangle.
+        ID2D1PathGeometry* geo = nullptr;
+        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo))) {
+            ID2D1GeometrySink* sink = nullptr;
+            if (SUCCEEDED(geo->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx - 3.5f, cy - 5.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx + 5.0f, cy));
+                sink->AddLine(D2D1::Point2F(cx - 3.5f, cy + 5.0f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                safeRelease(sink);
+                target_->FillGeometry(geo, brush_);
+            }
+            safeRelease(geo);
+        }
+    }
+}
+
 void D2DRenderer::render(HWND hwnd,
                          const LogScopeSnapshot& scope,
                          const TrackBadgeInfo& track,
@@ -254,6 +303,14 @@ void D2DRenderer::render(HWND hwnd,
         tx += 66.0f;
     }
 
+    // Bitwig Link status dot next to title.
+    {
+        const float cy = layout.headerRect.bottom * 0.5f;
+        brush_->SetColor(scope.bridgeLinked ? rgba(90, 215, 130) : rgba(85, 92, 106));
+        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.0f, cy), 3.5f, 3.5f), brush_);
+        tx += 12.0f;
+    }
+
     if (track.hasName && track.name[0] != '\0') {
         const float cy = layout.headerRect.bottom * 0.5f;
         brush_->SetColor(rgba(track.r, track.g, track.b));
@@ -284,6 +341,8 @@ void D2DRenderer::render(HWND hwnd,
     drawPill(toD2D(layout.btn4B), L"4B", scope.previewActive && scope.activeStep == kStep4Bars, hoverZone == UiHitZone::Btn4B, accent);
     drawPill(toD2D(layout.btnHalve), L"\u00F72", false, hoverZone == UiHitZone::BtnHalve, accent);
     drawPill(toD2D(layout.btnDouble), L"\u00D72", false, hoverZone == UiHitZone::BtnDouble, accent);
+    drawPlayPausePill(toD2D(layout.btnPlayPause), scope.previewActive, scope.loopPlaying,
+                      hoverZone == UiHitZone::BtnPlayPause);
     drawPill(toD2D(layout.btnCancel), L"Cancel", false, hoverZone == UiHitZone::BtnCancel, rgba(240, 96, 96));
 
     drawBeatsSlider(toD2D(layout.beatsSliderRect), scope.beatsMultiplier, hoverZone == UiHitZone::SliderBeats);
@@ -297,6 +356,21 @@ void D2DRenderer::render(HWND hwnd,
     wchar_t xfadeText[20];
     std::swprintf(xfadeText, 20, L"%.0fms", scope.crossfadeMs);
     drawPill(toD2D(layout.btnXFade), xfadeText, false, hoverZone == UiHitZone::BtnXFade, accent);
+
+    float commitPulse = 0.0f;
+    if (scope.committing) {
+        const double tSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        commitPulse = 0.5f + 0.5f * static_cast<float>(std::sin(tSec * 2.5 * 6.28318530717958647692));
+        const uint8_t pr = static_cast<uint8_t>(72 + (255 - 72) * commitPulse);
+        const uint8_t pg = static_cast<uint8_t>(200 + (180 - 200) * commitPulse);
+        const uint8_t pb = static_cast<uint8_t>(168 + (72 - 168) * commitPulse);
+        drawPill(toD2D(layout.btnCommit), L"Committing...", true,
+                 hoverZone == UiHitZone::BtnCommit, rgba(pr, pg, pb));
+    } else {
+        drawPill(toD2D(layout.btnCommit), L"\u2192 Commit", scope.bridgeLinked,
+                 hoverZone == UiHitZone::BtnCommit, rgba(72, 200, 168));
+    }
 
     // ---- 64-bar logarithmic strip background ----
     const D2D1_ROUNDED_RECT stripRR = D2D1::RoundedRect(toD2D(layout.stripRect), 6.0f, 6.0f);
@@ -312,6 +386,7 @@ void D2DRenderer::render(HWND hwnd,
 
     // Vertical log gridlines & labels
     const double barBeats = (scope.barBeats > 0.0) ? scope.barBeats : 4.0;
+    float minLabelLeft = layout.stripRect.right - 36.0f;
     for (int s = 4; s < kNumLadderSteps; ++s) {
         const double b = stepBaseBeats(s, barBeats);
         const float gx = ageToPixelX(b, barBeats, stripL, stripW);
@@ -320,11 +395,19 @@ void D2DRenderer::render(HWND hwnd,
         target_->DrawLine(D2D1::Point2F(gx, mainT), D2D1::Point2F(gx, layout.shiftRailRect.bottom), brush_, 1.0f);
 
         if (axisFmt_ && s >= 6) {
-            wchar_t lbl[16];
-            utf8ToWide(stepLabel(s), lbl, 16);
-            brush_->SetColor(rgba(120, 128, 142));
-            target_->DrawText(lbl, static_cast<UINT32>(wcslen(lbl)), axisFmt_,
-                               D2D1::RectF(gx - 22.0f, mainT + 2.0f, gx + 22.0f, mainT + 16.0f), brush_);
+            constexpr float halfW = 24.0f;
+            const float boxL = std::max(stripL + 2.0f, gx - halfW);
+            const float boxR = boxL + halfW * 2.0f;
+            if (boxR <= minLabelLeft) {
+                char utf8Lbl[24];
+                formatStepLabel(s, scope.beatsMultiplier, utf8Lbl, sizeof(utf8Lbl));
+                wchar_t lbl[24];
+                utf8ToWide(utf8Lbl, lbl, 24);
+                brush_->SetColor(rgba(120, 128, 142));
+                target_->DrawText(lbl, static_cast<UINT32>(wcslen(lbl)), axisFmt_,
+                                   D2D1::RectF(boxL, mainT + 2.0f, boxR, mainT + 16.0f), brush_);
+                minLabelLeft = boxL - 2.0f;
+            }
         }
     }
 
@@ -371,13 +454,25 @@ void D2DRenderer::render(HWND hwnd,
         }
 
         // Loop bracket box.
-        brush_->SetColor(rgba(88, 196, 255, 0.18f));
-        target_->FillRectangle(D2D1::RectF(lx0, mainT, lx1, mainB), brush_);
-        brush_->SetColor(rgba(88, 196, 255, 0.95f));
-        target_->DrawRectangle(D2D1::RectF(lx0, mainT + 0.5f, lx1, mainB - 0.5f), brush_, 1.5f);
+        if (!scope.loopPlaying) {
+            brush_->SetColor(rgba(240, 175, 65, 0.12f));
+            target_->FillRectangle(D2D1::RectF(lx0, mainT, lx1, mainB), brush_);
+            brush_->SetColor(rgba(240, 175, 65, 0.75f));
+            target_->DrawRectangle(D2D1::RectF(lx0, mainT + 0.5f, lx1, mainB - 0.5f), brush_, 1.5f);
+        } else {
+            brush_->SetColor(rgba(88, 196, 255, 0.18f));
+            target_->FillRectangle(D2D1::RectF(lx0, mainT, lx1, mainB), brush_);
+            if (scope.committing) {
+                brush_->SetColor(rgba(72, 215, 172, 0.55f + 0.40f * commitPulse));
+                target_->DrawRectangle(D2D1::RectF(lx0, mainT + 0.5f, lx1, mainB - 0.5f), brush_, 2.5f);
+            } else {
+                brush_->SetColor(rgba(88, 196, 255, 0.95f));
+                target_->DrawRectangle(D2D1::RectF(lx0, mainT + 0.5f, lx1, mainB - 0.5f), brush_, 1.5f);
+            }
+        }
 
         // Playhead line.
-        brush_->SetColor(rgba(255, 255, 255, 0.95f));
+        brush_->SetColor(scope.loopPlaying ? rgba(255, 255, 255, 0.95f) : rgba(240, 175, 65, 0.80f));
         target_->DrawLine(D2D1::Point2F(phX, mainT), D2D1::Point2F(phX, mainB), brush_, 2.0f);
     }
 
@@ -398,14 +493,19 @@ void D2DRenderer::render(HWND hwnd,
                       brush_, 1.0f);
 
     const float railMidY = (layout.shiftRailRect.top + layout.shiftRailRect.bottom) * 0.5f;
-    wchar_t shiftText[64];
+    wchar_t shiftText[96];
     if (scope.previewActive) {
-        std::swprintf(shiftText, 64, L"WINDOW SHIFT: %+.2f bt   |   %hs  %.1f BPM",
+        char activeLbl[24];
+        formatStepLabel(scope.activeStep, scope.beatsMultiplier, activeLbl, sizeof(activeLbl));
+        const wchar_t* stateSuffix = !scope.loopPlaying ? L"   |   PAUSED"
+                                   : (!scope.hostPlaying ? L"   |   FREE PLAY" : L"");
+        std::swprintf(shiftText, 96, L"WINDOW SHIFT: %+.2f bt   |   %hs  %.1f BPM%ls",
                       scope.shiftBeats,
-                      stepLabel(scope.activeStep),
-                      scope.bpm);
+                      activeLbl,
+                      scope.bpm,
+                      stateSuffix);
     } else {
-        std::swprintf(shiftText, 64, L"WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click/hold strip to loop",
+        std::swprintf(shiftText, 96, L"WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click/hold strip to loop",
                       scope.bpm);
     }
     if (pillFmt_) {

@@ -23,6 +23,8 @@ void buildLogScopeSnapshot(const PreviewEngine& engine,
     out.barBeats = barBeats;
     out.bpm = bpm;
     out.previewActive = engine.isActive();
+    out.loopPlaying = engine.isLoopPlaying();
+    out.hostPlaying = engine.clock().isPlaying();
     out.captureFrozen = engine.audioRings().isCaptureFrozen();
     out.previewingAudio = engine.isPreviewingAudio();
     out.previewingMidi = engine.isPreviewingMidi();

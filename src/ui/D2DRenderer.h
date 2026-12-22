@@ -43,6 +43,10 @@ private:
                   bool active,
                   bool hovered,
                   D2D1_COLOR_F activeColor) noexcept;
+    void drawPlayPausePill(const D2D1_RECT_F& rect,
+                           bool previewActive,
+                           bool loopPlaying,
+                           bool hovered) noexcept;
     void drawBeatsSlider(const D2D1_RECT_F& rect,
                          int beatsValue,
                          bool hovered) noexcept;

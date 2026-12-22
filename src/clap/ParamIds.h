@@ -26,7 +26,8 @@ enum ParamId : clap_id {
     kParamBufferSeconds = 10,
     kParamLatchMode = 11,
     kParamCommitTrigger = 12,
-    kParamCount = 13
+    kParamLoopPlaying = 13,
+    kParamCount = 14
 };
 
 struct ParamMeta {
@@ -79,6 +80,9 @@ inline const std::array<ParamMeta, kParamCount>& paramMetadataTable() noexcept {
           0.0, 1.0, 1.0 },
         { kParamCommitTrigger, "Commit Trigger", "Bridge",
           CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
+          0.0, 1.0, 0.0 },
+        { kParamLoopPlaying, "Loop Play", "Transport",
+          CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_REQUIRES_PROCESS,
           0.0, 1.0, 0.0 },
     }};
     return kTable;
@@ -147,6 +151,9 @@ inline bool formatParamValue(clap_id id, double value, char* buf, uint32_t cap) 
             return true;
         case kParamLatchMode:
             std::snprintf(buf, cap, "%s", (v >= 0.5) ? "Latch" : "Hold");
+            return true;
+        case kParamLoopPlaying:
+            std::snprintf(buf, cap, "%s", (v >= 0.5) ? "Play" : "Pause");
             return true;
         default:
             return false;

@@ -56,7 +56,7 @@ inline double pixelXToAge(float px, double barBeats, float leftPx, float widthPx
 }
 
 inline int ageToNearestStep(double ageBeats, double barBeats) noexcept {
-    const double safeAge = std::max(kLogAxisMinBeats * 0.5, ageBeats);
+    const double safeAge = std::max(stepBaseBeats(0, barBeats) * 0.5, ageBeats);
     const double logAge = std::log2(safeAge);
     int bestStep = 0;
     double bestDist = std::numeric_limits<double>::infinity();
