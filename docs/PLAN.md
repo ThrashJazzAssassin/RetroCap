@@ -9,19 +9,21 @@ RetroCap is built around a single unified **Preview-First Always** workflow spli
 1. **`RetroCap.clap` (Lean Native C++20 CLAP Plugin — Windows-first):**
    - **Dependencies:** Only header-only **`free-audio/clap`** (MIT) + Windows SDK (`Direct2D`, `DirectWrite`, `WinSock2`). Zero JUCE, zero third-party GUI libs, CLAP-only (~1–2 s incremental MSVC/Ninja builds).
    - **Single Circular Audio + MIDI Recorder & Preview Repeater per Instance:** Continuously records stereo Audio **and** MIDI up to **64 bars** (default **160 s** ring ≈ 61 MB at 48 kHz, covering 64 bars down to 96 BPM; configurable up to **256 s** for 60 BPM). **Recording never stops while previewing**, so live audio/MIDI arriving after a trigger keeps recording and can be slipped **forward** (as well as backward) via Window Shift.
-   - **Preview-First Always (`0 ms` Catch, Zero Clip Clutter):** Every trigger — pressing `1 / 2 / 4 Bars` (global Bitwig key/MIDI shortcut even when the plugin window is closed) or clicking/holding the 64-bar strip (`1/64` beat .. `64` bars × `Beats 1–8`) — immediately starts **`0 ms` rolling preview playback** ending **NOW** (e.g., triggering `2 Bars` at bar `5.3` instantly loops `[3.3 .. 5.3)`).
-     - Pressing a **different** length while previewing live-resizes in `SYNC` mode.
-     - Pressing the **same** length a second time **cancels** the preview cleanly back to idle unity passthrough.
+   - **Preview-First Always — One Unified Power-of-2 Ladder (`0 ms` Catch, Zero Clip Clutter):** Every length — from `1/64` beat up to `64` bars (`step 0..14`: `1/64, 1/32, 1/16, 1/8, 1/4, 1/2, 1, 2` beats; `1, 2, 4, 8, 16, 32, 64` bars, multiplied by `Beats 1–8`) — runs through **one single `triggerStep(step)` mechanism**. `1`, `2`, and `4` bars are simply steps `8`, `9`, and `10` on that ladder, not a separate feature. Whether triggered by a global Bitwig key/MIDI shortcut (even with the plugin window closed), a CLAP parameter, or clicking/holding the 64-bar strip, it immediately starts **`0 ms` rolling preview playback** ending **NOW** (e.g., triggering step `9` (`2 Bars`) at bar `5.3` instantly loops `[3.3 .. 5.3)`).
+     - Triggering a **different** power-of-2 step while previewing live-resizes in `SYNC` mode (`Halve ÷2` / `Double ×2` step `-1/+1` on the same ladder).
+     - Triggering the **same** step a second time **cancels** the preview cleanly back to idle unity passthrough.
      - **Window Shift** slides the preview window both backward (into earlier history) and forward (into material recorded since triggering), pinning a CoW snapshot only if the live ring approaches overwriting `loopStartFrame` 64 bars later.
    - **Signal-Aware Audio + MIDI Output & Transparent Insert:** Idle passes Audio & MIDI straight through at unity. During preview, replaces live signal cleanly (avoiding doubling, with a lightweight `Thru` toggle) and **auto-detects** preview output by recorded signal (emits MIDI when MIDI is present, Audio when Audio is present, or both), with a header **`A / M / A+M`** override pill.
    - **Right-to-Left 64-Bar Logarithmic Waveform + MIDI Piano-Roll Display (Direct2D):** 14 exact log2 octaves from `1/64` beat on the right (`NOW`) to `64` bars on the left — newest audio & MIDI are horizontally widest and progressively squash leftward as they age. Supports momentary hold/drag repeat and latched auditioning.
 
 2. **`bitwig-retrocap` (Bitwig Studio 6.1.10 Patchbay Mod — BML `0.36.0-dev.17`):**
    - Built with official Patchbay frameworks (`action-menu-composition-framework`, `preferences-composition-framework`, `notifications-framework`) + Java 25's bundled `jdk.httpserver`.
-   - Registers native Bitwig Actions bindable to **both keyboard shortcuts AND MIDI notes/CCs** in Bitwig *Settings -> Shortcuts*:
-     - `RetroCap: Preview Last 1 Bar (Toggle)`
-     - `RetroCap: Preview Last 2 Bars (Toggle)`
-     - `RetroCap: Preview Last 4 Bars (Toggle)`
+   - Registers native Bitwig Actions bindable to **both keyboard shortcuts AND MIDI notes/CCs** in Bitwig *Settings -> Shortcuts* — all invoking the exact same power-of-2 ladder (`POST /v1/trigger { "step": ... }` / `delta`):
+     - `RetroCap: Trigger 1 Bar (Step 8, Toggle)`
+     - `RetroCap: Trigger 2 Bars (Step 9, Toggle)`
+     - `RetroCap: Trigger 4 Bars (Step 10, Toggle)`
+     - `RetroCap: Halve Length (÷2)` & `RetroCap: Double Length (×2)` (steps cleanly across all 15 powers of 2 from `1/64` beat to `64` bars)
+     - `RetroCap: Toggle Last Length`
      - `RetroCap: Commit Loop to Clip Launcher`
      - `RetroCap: Cancel Preview`
    - **Exact Preview-to-Clip Parity & Bar-Aligned Launching:** On **Commit** (or clicking `-> Bitwig Clip` in the plugin; if pressed while idle, commits the last-used length, default 4 bars), exports the **full recorded buffer** (`.wav` with `acid` + `smpl` chunks and/or `.mid` 960 PPQN SMF; configurable `Full / ±4 bars / Loop only` margin), places the clip in the **next empty Clip Launcher slot** on the target track (track-aware: Audio -> Audio clip, Instrument -> Note clip, Hybrid -> both in adjacent slots), keeps the **exact captured loop `[loop_start, loop_length]`** intact (preserving pickup notes and preview parity), and sets Bitwig's separate **`play_start` to the first bar downbeat inside that loop** (e.g., `4.0` inside `[3.3 .. 5.3)`) so launching on any bar stays 100% locked to Bitwig's grid.
@@ -32,7 +34,7 @@ RetroCap is built around a single unified **Preview-First Always** workflow spli
 ```mermaid
 flowchart LR
     subgraph BW["Bitwig Studio 6.1.10 (JVM - Patchbay BML 0.36)"]
-        ACT["RetroCapActions (bml.actions)\nKeys & MIDI Learn:\nPreview 1 / 2 / 4 Bars (Toggle)\nCommit Loop / Cancel Preview"]
+        ACT["RetroCapActions (bml.actions)\nKeys & MIDI Learn (one ladder):\nTrigger Step (1/2/4 Bars, ÷2, ×2)\nCommit Loop / Cancel"]
         SET["RetroCapSettings (bml.preferences)\n& Notifications (bml.notifications)"]
         SRV["BridgeHttpServer\n127.0.0.1 (jdk.httpserver)\nbitwig-bridge.json + Token"]
         IMP["ClipLauncherImporter\nTrack-Aware Slot Finder +\nLauncherClipInsertionPoint +\nloop_start / loop_length / play_start\n+ Quantized Launch & Release"]
@@ -44,8 +46,8 @@ flowchart LR
         IO["Background Bridge & File Worker\nSpscQueue Snapshot ->\nFull WAV (acid+smpl) + SMF .mid\nWinSock2 Loopback IPC (<0.2 ms)"]
     end
 
-    ACT -->|"1. Preview 1/2/4 or Cancel (<0.2 ms)\n2. Commit active loop"| SRV
-    SRV <-->|"JSON over 127.0.0.1\n(/v1/register, /v1/preview, /v1/cancel,\n/v1/commit, /v1/release, /v1/push-clip)"| IO
+    ACT -->|"1. Trigger power-of-2 step or Cancel (<0.2 ms)\n2. Commit active loop"| SRV
+    SRV <-->|"JSON over 127.0.0.1\n(/v1/register, /v1/trigger, /v1/cancel,\n/v1/commit, /v1/release, /v1/push-clip)"| IO
     IO <-->|"Lock-free cmd, snapshot\n& quantized release"| RT
     RT -->|"Double-buffered\nAudio + MIDI Scope"| GUI
     GUI -->|"Commit to Bitwig"| IO
@@ -96,7 +98,7 @@ RetroCap/
 │   │   ├── MidiFileWriter.h/.cpp        # Dependency-free 960 PPQN SMF (.mid) writer with tempo/meter meta-events
 │   │   └── CaptureExporter.h/.cpp       # Background worker: full-buffer export + loop_start/loop_length/play_start JSON
 │   ├── bridge/
-│   │   └── BitwigBridgeClient.h/.cpp    # WinSock2 127.0.0.1 HTTP/JSON client/listener (register, preview, cancel, commit, release, push-clip)
+│   │   └── BitwigBridgeClient.h/.cpp    # WinSock2 127.0.0.1 HTTP/JSON client/listener (register, trigger, cancel, commit, release, push-clip)
 │   └── ui/
 │       ├── Win32GuiHost.h/.cpp          # CLAP_EXT_GUI (CLAP_WINDOW_API_WIN32), DPI scaling, 60 Hz timer, mouse/wheel input
 │       ├── D2DRenderer.h/.cpp           # Direct2D + DirectWrite renderer: 64-bar log waveform + MIDI piano-roll + Committing pulse + controls
@@ -116,7 +118,7 @@ RetroCap/
         │   ├── actions.properties
         │   └── preferences.properties
         └── src/com/retrocap/bitwig/
-            ├── RetroCapActions.java     # bml.actions: Preview 1/2/4 Bars (Toggle), Commit Loop, Cancel Preview (keys + MIDI learn)
+            ├── RetroCapActions.java     # bml.actions: Trigger Step (1/2/4 Bars, ÷2, ×2, Last), Commit Loop, Cancel (keys + MIDI learn)
             ├── RetroCapSettings.java    # bml.preferences: margin mode, bar-seam snap, Hybrid mode, fallback, bit depth
             ├── BridgeHttpServer.java    # jdk.httpserver on 127.0.0.1 + instance registry + token file
             ├── BitwigClipImporter.java  # Track-aware slot finder, LauncherClipInsertionPoint, loop_start/loop_length/play_start, quantized launch + plugin release
@@ -150,7 +152,7 @@ RetroCap/
 ### Phase 4 — Full-Buffer WAV / SMF Exporters & Loopback Bridge
 - `WavWriter` (32-bit float / 24-bit PCM stereo with `acid` + `smpl` chunks) & `MidiFileWriter` (960 PPQN Type-0 SMF with tempo/meter meta-events).
 - `CaptureExporter`: background worker exporting full buffer (or `±4 bars` / `Loop only`) with exact `loopStartBeats`, `loopLengthBeats`, and internal bar-downbeat `playStartBeats` (zero audio-thread I/O).
-- `BitwigBridgeClient`: WinSock2 `127.0.0.1` client/listener (<0.2 ms round-trip) reading `%LOCALAPPDATA%\RetroCap\bitwig-bridge.json`, registering instances, serving `/v1/preview`, `/v1/cancel`, `/v1/commit`, `/v1/release`, and pushing `/v1/push-clip`.
+- `BitwigBridgeClient`: WinSock2 `127.0.0.1` client/listener (<0.2 ms round-trip) reading `%LOCALAPPDATA%\RetroCap\bitwig-bridge.json`, registering instances, serving `/v1/trigger` (unified power-of-2 step `0..14` or relative `delta: -1/+1`, optional `beats`), `/v1/cancel`, `/v1/commit`, `/v1/release`, and pushing `/v1/push-clip`.
 
 ### Phase 5 — Bitwig Studio 6.1.10 Patchbay Mod (`bitwig-retrocap`)
 - First inspect Bitwig 6.1.10 `bitwig.jar` via `bml-modkit.jar compile-jar` + `javap -p` to verify exact signatures for `LauncherClipInsertionPoint`, track Audio/Instrument/Hybrid type detection, Clip Launcher slot lookup/launch + launch-quantization beat calculation, and Ramona clip properties (`play_start`, `loop_start`, `loop_length`, `is_loop_enabled`).
@@ -179,6 +181,6 @@ RetroCap/
 ### Manual Verification (Bitwig Studio 6.1.10 via Patchbay Launcher)
 1. Enable `bitwig-retrocap` (+ `action-menu-composition-framework`, `preferences-composition-framework`, `notifications-framework`) in Patchbay Launcher and boot Bitwig 6.1.10.
 2. Add `C:\dev\Audio Plugin\RetroCap\dist` to Bitwig Plug-in Locations and verify `RetroCap.clap` scans cleanly.
-3. Bind both keyboard shortcuts and MIDI controller commands under *Settings -> Shortcuts -> RetroCap* (`Preview Last 1 / 2 / 4 Bars`, `Commit Loop to Clip Launcher`, `Cancel Preview`).
-4. **Preview-First Audio & MIDI Verification:** Trigger `Preview 2 Bars` mid-bar (e.g., bar `5.3`) -> verify instant `0 ms` rolling loop `[3.3..5.3)`, verify continuous background recording lets Window Shift slip both backward and forward, verify pressing `4 Bars` resizes live in `SYNC`, and pressing `4 Bars` again toggles back to live idle.
+3. Bind both keyboard shortcuts and MIDI controller commands under *Settings -> Shortcuts -> RetroCap* (`Trigger 1 / 2 / 4 Bars`, `Halve ÷2`, `Double ×2`, `Commit Loop to Clip Launcher`, `Cancel Preview`).
+4. **Unified Power-of-2 Preview Verification:** Trigger `2 Bars` (step `9`) mid-bar (e.g., bar `5.3`) -> verify instant `0 ms` rolling loop `[3.3..5.3)`, verify continuous recording lets Window Shift slip both backward and forward, verify `Double ×2` / `4 Bars` (step `10`) and `Halve ÷2` (down to `1/64` beat) live-resize smoothly in `SYNC`, and pressing the active step again toggles back to live idle.
 5. **Commit & Launch-Quantized Handoff Verification:** While previewing (on Audio, Instrument, and Hybrid tracks), press `Commit Loop` -> verify `Committing...` pulse during async import, verify clip lands in next empty Clip Launcher slot with full buffer + exact `[loop_start, loop_length]` + `play_start` on internal bar downbeat, and verify Bitwig launches the clip on the launch-quantized beat while `RetroCap.clap` seamlessly releases back to idle with zero double playback.
