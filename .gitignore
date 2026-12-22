@@ -1,0 +1,19 @@
+# Build outputs
+build/
+build-ninja/
+dist/
+out/
+libs/
+
+# IDE / OS
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Patchbay build scratch & generated compile jars (never commit Bitwig jars)
+bitwig-mod/work/
+bitwig-mod/out/
+*.compile.jar
