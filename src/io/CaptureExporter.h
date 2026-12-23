@@ -21,6 +21,11 @@ enum class ExportMarginMode : int {
     LoopOnly = 2
 };
 
+enum class ExportPurpose : uint8_t {
+    DragDrop = 0,
+    BitwigCommit = 1
+};
+
 // POD-friendly job struct so audio-thread submission is strictly zero-allocation.
 struct ExportJob {
     const AudioRingBuffer* audioRing = nullptr;
@@ -35,6 +40,10 @@ struct ExportJob {
     bool exportMidi = false;
     ExportMarginMode marginMode = ExportMarginMode::Full;
     WavFormat wavFormat = WavFormat::Float32;
+    ExportPurpose purpose = ExportPurpose::BitwigCommit;
+    double crossfadeMs = 0.0;
+    int beatsMultiplier = kDefaultBeatsMultiplier;
+    bool rotateToDownbeat = false;
     bool hostPlaying = false;
     double hostBeat = 0.0;
     uint64_t commitId = 0;
@@ -42,6 +51,7 @@ struct ExportJob {
 
 struct ExportResult {
     bool success = false;
+    ExportPurpose purpose = ExportPurpose::BitwigCommit;
     uint64_t commitId = 0;
     std::string audioPath;
     std::string midiPath;

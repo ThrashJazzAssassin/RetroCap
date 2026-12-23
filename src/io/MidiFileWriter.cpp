@@ -114,42 +114,125 @@ bool writeMidiFromCollected(const MidiWriteParams& params,
     // Filter orphan NoteOffs and close any still-held notes at exportEndTick.
     std::vector<TimedMidiMsg> cleanMsgs;
     cleanMsgs.reserve(msgs.size() + 16);
-    uint16_t activeNotes[16][128]{};
-    int64_t lastEventTick = 0;
 
-    for (const TimedMidiMsg& m : msgs) {
-        const uint8_t type = m.status & 0xF0u;
-        const uint8_t ch = m.status & 0x0Fu;
-        const bool isNoteOn = (type == 0x90u && m.data2 > 0);
-        const bool isNoteOff = (type == 0x80u || (type == 0x90u && m.data2 == 0));
-
-        if (isNoteOn) {
-            if (activeNotes[ch][m.data1] < UINT16_MAX) {
-                ++activeNotes[ch][m.data1];
-            }
-            cleanMsgs.push_back(m);
-            lastEventTick = std::max(lastEventTick, m.tick);
-        } else if (isNoteOff) {
-            if (activeNotes[ch][m.data1] == 0) {
-                continue; // skip orphan NoteOff
-            }
-            --activeNotes[ch][m.data1];
-            cleanMsgs.push_back(m);
-            lastEventTick = std::max(lastEventTick, m.tick);
-        } else {
-            cleanMsgs.push_back(m);
-            lastEventTick = std::max(lastEventTick, m.tick);
-        }
+    int64_t rotTick = 0;
+    if (params.rotationOffsetFrames > 0 && params.exportNumFrames > 0 && exportEndTick > 0) {
+        const int64_t rotFrames = wrapIndex(params.rotationOffsetFrames, params.exportNumFrames);
+        const int64_t rawRotTick = static_cast<int64_t>(std::llround(
+            samplesToBeats(static_cast<double>(rotFrames), safeBpm, safeSr) * static_cast<double>(ppqn)));
+        rotTick = wrapIndex(rawRotTick, exportEndTick);
     }
 
-    const int64_t closeTick = std::max(lastEventTick, exportEndTick);
-    for (int ch = 0; ch < 16; ++ch) {
-        for (int key = 0; key < 128; ++key) {
-            while (activeNotes[ch][key] > 0) {
-                cleanMsgs.push_back({ closeTick, static_cast<uint8_t>(0x80u | ch), static_cast<uint8_t>(key), 0u });
-                --activeNotes[ch][key];
+    if (rotTick == 0) {
+        uint16_t activeNotes[16][128]{};
+        int64_t lastEventTick = 0;
+
+        for (const TimedMidiMsg& m : msgs) {
+            const uint8_t type = m.status & 0xF0u;
+            const uint8_t ch = m.status & 0x0Fu;
+            const bool isNoteOn = (type == 0x90u && m.data2 > 0);
+            const bool isNoteOff = (type == 0x80u || (type == 0x90u && m.data2 == 0));
+
+            if (isNoteOn) {
+                if (activeNotes[ch][m.data1] < UINT16_MAX) {
+                    ++activeNotes[ch][m.data1];
+                }
+                cleanMsgs.push_back(m);
+                lastEventTick = std::max(lastEventTick, m.tick);
+            } else if (isNoteOff) {
+                if (activeNotes[ch][m.data1] == 0) {
+                    continue; // skip orphan NoteOff
+                }
+                --activeNotes[ch][m.data1];
+                cleanMsgs.push_back(m);
+                lastEventTick = std::max(lastEventTick, m.tick);
+            } else {
+                cleanMsgs.push_back(m);
+                lastEventTick = std::max(lastEventTick, m.tick);
             }
         }
+
+        const int64_t closeTick = std::max(lastEventTick, exportEndTick);
+        for (int ch = 0; ch < 16; ++ch) {
+            for (int key = 0; key < 128; ++key) {
+                while (activeNotes[ch][key] > 0) {
+                    cleanMsgs.push_back({ closeTick, static_cast<uint8_t>(0x80u | ch), static_cast<uint8_t>(key), 0u });
+                    --activeNotes[ch][key];
+                }
+            }
+        }
+    } else {
+        struct NoteSpan {
+            int64_t onTick = 0;
+            int64_t offTick = 0;
+            uint8_t ch = 0;
+            uint8_t key = 0;
+            uint8_t vel = 100;
+        };
+
+        std::vector<NoteSpan> spans;
+        std::vector<size_t> openStack[16][128];
+        std::vector<TimedMidiMsg> nonNoteMsgs;
+
+        for (const TimedMidiMsg& m : msgs) {
+            const uint8_t type = m.status & 0xF0u;
+            const uint8_t ch = m.status & 0x0Fu;
+            const bool isNoteOn = (type == 0x90u && m.data2 > 0);
+            const bool isNoteOff = (type == 0x80u || (type == 0x90u && m.data2 == 0));
+
+            if (isNoteOn) {
+                const size_t idx = spans.size();
+                spans.push_back({ m.tick, exportEndTick, ch, m.data1, m.data2 });
+                openStack[ch][m.data1].push_back(idx);
+            } else if (isNoteOff) {
+                auto& stack = openStack[ch][m.data1];
+                if (stack.empty()) {
+                    continue; // skip orphan NoteOff
+                }
+                const size_t idx = stack.back();
+                stack.pop_back();
+                spans[idx].offTick = std::max(spans[idx].onTick + 1, std::min(m.tick, exportEndTick));
+            } else {
+                nonNoteMsgs.push_back(m);
+            }
+        }
+
+        constexpr int64_t kDownbeatSnapTicks = 4;
+        for (const NoteSpan& n : spans) {
+            int64_t newOn = 0;
+            int64_t newOff = 1;
+            if (n.onTick >= rotTick) {
+                newOn = n.onTick - rotTick;
+                newOff = std::min(exportEndTick, std::max(newOn + 1, n.offTick - rotTick));
+            } else if (n.offTick <= rotTick) {
+                newOn = n.onTick + (exportEndTick - rotTick);
+                newOff = std::min(exportEndTick, std::max(newOn + 1, n.offTick + (exportEndTick - rotTick)));
+            } else if ((rotTick - n.onTick) <= kDownbeatSnapTicks) {
+                // Rounding jitter right before the downbeat — snap cleanly to tick 0.
+                newOn = 0;
+                newOff = std::min(exportEndTick, std::max<int64_t>(1, n.offTick - rotTick));
+            } else {
+                // Genuine pickup/anticipation crossing the downbeat — clamp to bar end.
+                newOn = n.onTick + (exportEndTick - rotTick);
+                newOff = exportEndTick;
+            }
+            cleanMsgs.push_back({ newOn, static_cast<uint8_t>(0x90u | n.ch), n.key, n.vel });
+            cleanMsgs.push_back({ newOff, static_cast<uint8_t>(0x80u | n.ch), n.key, 0u });
+        }
+
+        for (const TimedMidiMsg& m : nonNoteMsgs) {
+            cleanMsgs.push_back({ wrapIndex(m.tick - rotTick, exportEndTick), m.status, m.data1, m.data2 });
+        }
+
+        // Order NoteOffs before NoteOns at the exact same tick to avoid re-trigger chokes.
+        std::stable_sort(cleanMsgs.begin(), cleanMsgs.end(), [](const TimedMidiMsg& a, const TimedMidiMsg& b) {
+            if (a.tick != b.tick) {
+                return a.tick < b.tick;
+            }
+            const bool aIsNoteOn = ((a.status & 0xF0u) == 0x90u && a.data2 > 0);
+            const bool bIsNoteOn = ((b.status & 0xF0u) == 0x90u && b.data2 > 0);
+            return (!aIsNoteOn && bIsNoteOn);
+        });
     }
 
     // Build MTrk bytes.

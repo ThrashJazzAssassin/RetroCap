@@ -145,8 +145,8 @@ void D2DRenderer::resize(uint32_t pixelW, uint32_t pixelH) noexcept {
     }
 }
 
-UiLayout D2DRenderer::computeLayout(float dipW, float dipH) noexcept {
-    return computeUiLayout(dipW, dipH);
+UiLayout D2DRenderer::computeLayout(float dipW, float dipH, bool showBitwigCommit) noexcept {
+    return computeUiLayout(dipW, dipH, showBitwigCommit);
 }
 
 UiHitZone D2DRenderer::hitTest(const UiLayout& layout, float dipX, float dipY) noexcept {
@@ -271,18 +271,83 @@ void D2DRenderer::drawPlayPausePill(const D2D1_RECT_F& rect,
     }
 }
 
+void D2DRenderer::drawDragExportPill(const D2D1_RECT_F& rect,
+                                     DragUiState dragState,
+                                     bool hasLoop,
+                                     bool hovered) noexcept {
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, 4.0f, 4.0f);
+    D2D1_COLOR_F bg = hovered ? rgba(52, 86, 82) : rgba(36, 58, 56);
+    D2D1_COLOR_F border = hovered ? rgba(96, 214, 184) : rgba(62, 134, 118);
+    D2D1_COLOR_F fg = rgba(215, 244, 236);
+    const wchar_t* label = L"Drag";
+
+    if (dragState == DragUiState::Exporting) {
+        bg = rgba(240, 175, 65);
+        border = rgba(255, 210, 115);
+        fg = rgba(16, 18, 22);
+        label = L"Export...";
+    } else if (dragState == DragUiState::Dropped) {
+        bg = rgba(72, 208, 160);
+        border = rgba(110, 232, 188);
+        fg = rgba(16, 18, 22);
+        label = L"Dropped";
+    } else if (dragState == DragUiState::Saved) {
+        bg = rgba(88, 196, 255);
+        border = rgba(140, 218, 255);
+        fg = rgba(16, 18, 22);
+        label = L"Saved";
+    } else if (dragState == DragUiState::Empty) {
+        bg = rgba(120, 62, 62);
+        border = rgba(200, 96, 96);
+        fg = rgba(245, 225, 225);
+        label = L"Empty";
+    } else if (hasLoop) {
+        bg = hovered ? rgba(96, 220, 188) : rgba(72, 200, 168);
+        border = bg;
+        fg = rgba(16, 18, 22);
+    }
+
+    brush_->SetColor(bg);
+    target_->FillRoundedRectangle(rr, brush_);
+    brush_->SetColor(border);
+    target_->DrawRoundedRectangle(rr, brush_, 1.0f);
+
+    // 6-dot (2x3) drag grip handle on the left edge when idle.
+    const float textLeftOffset = (dragState == DragUiState::Idle) ? 14.0f : 2.0f;
+    if (dragState == DragUiState::Idle) {
+        const float cx = rect.left + 8.0f;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        brush_->SetColor(fg);
+        for (int row = -1; row <= 1; ++row) {
+            for (int col = 0; col < 2; ++col) {
+                const float dx = cx + static_cast<float>(col) * 3.5f - 1.5f;
+                const float dy = cy + static_cast<float>(row) * 3.8f;
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dx, dy), 1.05f, 1.05f), brush_);
+            }
+        }
+    }
+
+    if (pillFmt_) {
+        brush_->SetColor(fg);
+        target_->DrawText(label, static_cast<UINT32>(wcslen(label)), pillFmt_,
+                           D2D1::RectF(rect.left + textLeftOffset, rect.top, rect.right - 2.0f, rect.bottom),
+                           brush_);
+    }
+}
+
 void D2DRenderer::render(HWND hwnd,
                          const LogScopeSnapshot& scope,
                          const TrackBadgeInfo& track,
                          float dpiScale,
-                         UiHitZone hoverZone) noexcept {
+                         UiHitZone hoverZone,
+                         DragUiState dragState) noexcept {
     if (!ensureTarget(hwnd)) {
         return;
     }
 
     target_->SetDpi(dpiScale * 96.0f, dpiScale * 96.0f);
     const D2D1_SIZE_F size = target_->GetSize();
-    const UiLayout layout = computeLayout(size.width, size.height);
+    const UiLayout layout = computeLayout(size.width, size.height, scope.bitwigBridgeEnabled);
 
     target_->BeginDraw();
     target_->Clear(rgba(22, 24, 29));
@@ -300,15 +365,7 @@ void D2DRenderer::render(HWND hwnd,
         const wchar_t* title = L"RetroCap";
         brush_->SetColor(rgba(240, 244, 248));
         target_->DrawText(title, 8, titleFmt_, D2D1::RectF(tx, 0.0f, tx + 64.0f, layout.headerRect.bottom), brush_);
-        tx += 66.0f;
-    }
-
-    // Bitwig Link status dot next to title.
-    {
-        const float cy = layout.headerRect.bottom * 0.5f;
-        brush_->SetColor(scope.bridgeLinked ? rgba(90, 215, 130) : rgba(85, 92, 106));
-        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.0f, cy), 3.5f, 3.5f), brush_);
-        tx += 12.0f;
+        tx += 70.0f;
     }
 
     if (track.hasName && track.name[0] != '\0') {
@@ -357,20 +414,29 @@ void D2DRenderer::render(HWND hwnd,
     std::swprintf(xfadeText, 20, L"%.0fms", scope.crossfadeMs);
     drawPill(toD2D(layout.btnXFade), xfadeText, false, hoverZone == UiHitZone::BtnXFade, accent);
 
+    drawDragExportPill(toD2D(layout.btnDragExport), dragState, scope.previewActive,
+                       hoverZone == UiHitZone::BtnDragExport);
+
     float commitPulse = 0.0f;
-    if (scope.committing) {
-        const double tSec = std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        commitPulse = 0.5f + 0.5f * static_cast<float>(std::sin(tSec * 2.5 * 6.28318530717958647692));
-        const uint8_t pr = static_cast<uint8_t>(72 + (255 - 72) * commitPulse);
-        const uint8_t pg = static_cast<uint8_t>(200 + (180 - 200) * commitPulse);
-        const uint8_t pb = static_cast<uint8_t>(168 + (72 - 168) * commitPulse);
-        drawPill(toD2D(layout.btnCommit), L"Committing...", true,
-                 hoverZone == UiHitZone::BtnCommit, rgba(pr, pg, pb));
-    } else {
-        drawPill(toD2D(layout.btnCommit), L"\u2192 Commit", scope.bridgeLinked,
-                 hoverZone == UiHitZone::BtnCommit, rgba(72, 200, 168));
+    if (scope.bitwigBridgeEnabled) {
+        if (scope.committing) {
+            const double tSec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            commitPulse = 0.5f + 0.5f * static_cast<float>(std::sin(tSec * 2.5 * 6.28318530717958647692));
+            const uint8_t pr = static_cast<uint8_t>(72 + (255 - 72) * commitPulse);
+            const uint8_t pg = static_cast<uint8_t>(200 + (180 - 200) * commitPulse);
+            const uint8_t pb = static_cast<uint8_t>(168 + (72 - 168) * commitPulse);
+            drawPill(toD2D(layout.btnBitwigCommit), L"Clip...", true,
+                     hoverZone == UiHitZone::BtnBitwigCommit, rgba(pr, pg, pb));
+        } else {
+            drawPill(toD2D(layout.btnBitwigCommit), L"\u2192Clip", scope.bridgeLinked,
+                     hoverZone == UiHitZone::BtnBitwigCommit, rgba(72, 200, 168));
+        }
     }
+
+    const D2D1_COLOR_F bwColor = scope.bridgeLinked ? rgba(90, 215, 130) : rgba(240, 175, 65);
+    drawPill(toD2D(layout.btnBitwigToggle), L"BW", scope.bitwigBridgeEnabled,
+             hoverZone == UiHitZone::BtnBitwigToggle, bwColor);
 
     // ---- 64-bar logarithmic strip background ----
     const D2D1_ROUNDED_RECT stripRR = D2D1::RoundedRect(toD2D(layout.stripRect), 6.0f, 6.0f);
@@ -505,7 +571,7 @@ void D2DRenderer::render(HWND hwnd,
                       scope.bpm,
                       stateSuffix);
     } else {
-        std::swprintf(shiftText, 96, L"WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click/hold strip to loop",
+        std::swprintf(shiftText, 96, L"WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click strip to loop, drag 'Drag' to DAW",
                       scope.bpm);
     }
     if (pillFmt_) {

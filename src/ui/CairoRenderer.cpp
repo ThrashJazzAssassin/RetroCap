@@ -284,17 +284,84 @@ void CairoRenderer::drawBeatsSlider(const UiRect& rect,
                      label, "Sans", 11.0, CAIRO_FONT_WEIGHT_NORMAL);
 }
 
+void CairoRenderer::drawDragExportPill(const UiRect& rect,
+                                       DragUiState dragState,
+                                       bool hasLoop,
+                                       bool hovered) noexcept {
+    Rgba bg = hovered ? Rgba{ 52.0 / 255.0, 86.0 / 255.0, 82.0 / 255.0, 1.0 }
+                      : Rgba{ 36.0 / 255.0, 58.0 / 255.0, 56.0 / 255.0, 1.0 };
+    Rgba border = hovered ? Rgba{ 96.0 / 255.0, 214.0 / 255.0, 184.0 / 255.0, 1.0 }
+                          : Rgba{ 62.0 / 255.0, 134.0 / 255.0, 118.0 / 255.0, 1.0 };
+    Rgba fg = { 215.0 / 255.0, 244.0 / 255.0, 236.0 / 255.0, 1.0 };
+    const char* label = "Drag";
+
+    if (dragState == DragUiState::Exporting) {
+        bg = { 240.0 / 255.0, 175.0 / 255.0, 65.0 / 255.0, 1.0 };
+        border = { 1.0, 210.0 / 255.0, 115.0 / 255.0, 1.0 };
+        fg = { 16.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 1.0 };
+        label = "Export...";
+    } else if (dragState == DragUiState::Dropped) {
+        bg = { 72.0 / 255.0, 208.0 / 255.0, 160.0 / 255.0, 1.0 };
+        border = { 110.0 / 255.0, 232.0 / 255.0, 188.0 / 255.0, 1.0 };
+        fg = { 16.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 1.0 };
+        label = "Dropped";
+    } else if (dragState == DragUiState::Saved) {
+        bg = { 88.0 / 255.0, 196.0 / 255.0, 1.0, 1.0 };
+        border = { 140.0 / 255.0, 218.0 / 255.0, 1.0, 1.0 };
+        fg = { 16.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 1.0 };
+        label = "Saved";
+    } else if (dragState == DragUiState::Empty) {
+        bg = { 120.0 / 255.0, 62.0 / 255.0, 62.0 / 255.0, 1.0 };
+        border = { 200.0 / 255.0, 96.0 / 255.0, 96.0 / 255.0, 1.0 };
+        fg = { 245.0 / 255.0, 225.0 / 255.0, 225.0 / 255.0, 1.0 };
+        label = "Empty";
+    } else if (hasLoop) {
+        bg = hovered ? Rgba{ 96.0 / 255.0, 220.0 / 255.0, 188.0 / 255.0, 1.0 }
+                     : Rgba{ 72.0 / 255.0, 200.0 / 255.0, 168.0 / 255.0, 1.0 };
+        border = bg;
+        fg = { 16.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 1.0 };
+    }
+
+    addRoundedRectPath(cr_, rect, 4.0);
+    cairo_set_source_rgba(cr_, bg.r, bg.g, bg.b, bg.a);
+    cairo_fill_preserve(cr_);
+    cairo_set_source_rgba(cr_, border.r, border.g, border.b, border.a);
+    cairo_set_line_width(cr_, 1.0);
+    cairo_stroke(cr_);
+
+    const float textLeftOffset = (dragState == DragUiState::Idle) ? 14.0f : 2.0f;
+    if (dragState == DragUiState::Idle) {
+        const double cx = rect.left + 8.0;
+        const double cy = (rect.top + rect.bottom) * 0.5;
+        cairo_set_source_rgba(cr_, fg.r, fg.g, fg.b, fg.a);
+        for (int row = -1; row <= 1; ++row) {
+            for (int col = 0; col < 2; ++col) {
+                const double dx = cx + static_cast<double>(col) * 3.5 - 1.5;
+                const double dy = cy + static_cast<double>(row) * 3.8;
+                cairo_arc(cr_, dx, dy, 1.05, 0.0, 2.0 * kPi);
+                cairo_fill(cr_);
+            }
+        }
+    }
+
+    cairo_set_source_rgba(cr_, fg.r, fg.g, fg.b, fg.a);
+    drawTextCentered(cr_, { rect.left + textLeftOffset, rect.top, rect.right - 2.0f, rect.bottom },
+                     label, "Sans", 11.0, CAIRO_FONT_WEIGHT_NORMAL);
+}
+
 void CairoRenderer::render(const LogScopeSnapshot& scope,
                            const TrackBadgeInfo& track,
                            float dpiScale,
-                           UiHitZone hoverZone) noexcept {
+                           UiHitZone hoverZone,
+                           DragUiState dragState) noexcept {
     if (!cr_ || !surface_) {
         return;
     }
 
     const float scale = (dpiScale > 0.25f && dpiScale <= 4.0f) ? dpiScale : 1.0f;
     const UiLayout layout = computeUiLayout(static_cast<float>(width_) / scale,
-                                            static_cast<float>(height_) / scale);
+                                            static_cast<float>(height_) / scale,
+                                            scope.bitwigBridgeEnabled);
 
     cairo_push_group(cr_);
     cairo_save(cr_);
@@ -320,20 +387,7 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
     setColor(cr_, 240, 244, 248);
     drawTextLeftCentered(cr_, { tx, 0.0f, tx + 64.0f, layout.headerRect.bottom },
                          "RetroCap", "Sans", 13.0, CAIRO_FONT_WEIGHT_BOLD);
-    tx += 66.0f;
-
-    // Bitwig Link status dot next to title.
-    {
-        const double cy = layout.headerRect.bottom * 0.5;
-        if (scope.bridgeLinked) {
-            setColor(cr_, 90, 215, 130);
-        } else {
-            setColor(cr_, 85, 92, 106);
-        }
-        cairo_arc(cr_, tx + 3.0, cy, 3.5, 0.0, 2.0 * kPi);
-        cairo_fill(cr_);
-        tx += 12.0f;
-    }
+    tx += 70.0f;
 
     if (track.hasName && track.name[0] != '\0') {
         const double cy = layout.headerRect.bottom * 0.5;
@@ -386,22 +440,31 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
     std::snprintf(xfadeText, sizeof(xfadeText), "%.0fms", scope.crossfadeMs);
     drawPill(layout.btnXFade, xfadeText, false, hoverZone == UiHitZone::BtnXFade, accent);
 
+    drawDragExportPill(layout.btnDragExport, dragState, scope.previewActive,
+                       hoverZone == UiHitZone::BtnDragExport);
+
     const Rgba teal{ 72.0 / 255.0, 200.0 / 255.0, 168.0 / 255.0, 1.0 };
     double commitPulse = 0.0;
-    if (scope.committing) {
-        const double tSec = std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        commitPulse = 0.5 + 0.5 * std::sin(tSec * 2.5 * 2.0 * kPi);
-        const Rgba pulseColor{
-            (72.0 + (255.0 - 72.0) * commitPulse) / 255.0,
-            (200.0 + (180.0 - 200.0) * commitPulse) / 255.0,
-            (168.0 + (72.0 - 168.0) * commitPulse) / 255.0,
-            1.0
-        };
-        drawPill(layout.btnCommit, "Committing...", true, hoverZone == UiHitZone::BtnCommit, pulseColor);
-    } else {
-        drawPill(layout.btnCommit, "\xE2\x86\x92 Commit", scope.bridgeLinked, hoverZone == UiHitZone::BtnCommit, teal);
+    if (scope.bitwigBridgeEnabled) {
+        if (scope.committing) {
+            const double tSec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            commitPulse = 0.5 + 0.5 * std::sin(tSec * 2.5 * 2.0 * kPi);
+            const Rgba pulseColor{
+                (72.0 + (255.0 - 72.0) * commitPulse) / 255.0,
+                (200.0 + (180.0 - 200.0) * commitPulse) / 255.0,
+                (168.0 + (72.0 - 168.0) * commitPulse) / 255.0,
+                1.0
+            };
+            drawPill(layout.btnBitwigCommit, "Clip...", true, hoverZone == UiHitZone::BtnBitwigCommit, pulseColor);
+        } else {
+            drawPill(layout.btnBitwigCommit, "\xE2\x86\x92""Clip", scope.bridgeLinked, hoverZone == UiHitZone::BtnBitwigCommit, teal);
+        }
     }
+
+    const Rgba bwGreen{ 90.0 / 255.0, 215.0 / 255.0, 130.0 / 255.0, 1.0 };
+    const Rgba bwColor = scope.bridgeLinked ? bwGreen : frozenAmber;
+    drawPill(layout.btnBitwigToggle, "BW", scope.bitwigBridgeEnabled, hoverZone == UiHitZone::BtnBitwigToggle, bwColor);
 
     // ---- 64-bar logarithmic strip background ----
     addRoundedRectPath(cr_, layout.stripRect, 6.0);
@@ -562,7 +625,7 @@ void CairoRenderer::render(const LogScopeSnapshot& scope,
                       scope.bpm,
                       stateSuffix);
     } else {
-        std::snprintf(shiftText, sizeof(shiftText), "WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click/hold strip to loop",
+        std::snprintf(shiftText, sizeof(shiftText), "WINDOW SHIFT RAIL (drag while previewing)   |   %.1f BPM   |   Click strip to loop, drag 'Drag' to DAW",
                       scope.bpm);
     }
     if (hoverZone == UiHitZone::StripShiftRail) {

@@ -51,7 +51,7 @@ const clap_plugin_descriptor_t kDescriptor = {
     "",
     "",
     "0.1.0",
-    "Zero-copy dual-ring retrospective Audio & MIDI looper for Bitwig Studio",
+    "Zero-copy dual-ring retrospective Audio & MIDI looper",
     kPluginFeatures
 };
 
@@ -306,6 +306,14 @@ bool RetroCapPlugin::init() noexcept {
             exportUnpinPending_.store(true, std::memory_order_release);
         },
         [this](const ExportResult& result) {
+            if (result.purpose == ExportPurpose::DragDrop) {
+                {
+                    std::lock_guard<std::mutex> lock(dragResultMutex_);
+                    lastDragResult_ = result;
+                }
+                dragResultReadySeq_.store(result.commitId, std::memory_order_release);
+                return;
+            }
             if (result.success && bridge_.isLinked()) {
                 const BridgePushClipResponse resp = bridge_.pushClip(result, buildBridgeMeta());
                 if (resp.ok && resp.releaseNow) {
@@ -320,39 +328,50 @@ bool RetroCapPlugin::init() noexcept {
             committing_.store(false, std::memory_order_release);
         });
 
-    BridgeCallbacks cbs{};
-    cbs.onTrigger = [this](const BridgeTriggerCommand& cmd) {
-        if (cmd.hasBeats) {
-            pushUiCommand({ UiCommandType::SetParamValue, kParamBeats, 0, static_cast<double>(cmd.beats) });
-        }
-        if (cmd.toggleLast) {
-            pushUiCommand({ UiCommandType::ToggleLastStep, 0, 0, 0.0 });
-        } else if (cmd.hasDelta) {
-            pushUiCommand({ UiCommandType::StepDelta, 0, cmd.delta, 0.0 });
-        } else if (cmd.hasStep) {
-            pushUiCommand({ cmd.selectOnly ? UiCommandType::SelectStep : UiCommandType::TriggerStep,
-                            kParamDivision, cmd.step, 0.0 });
-        }
-    };
-    cbs.onCancel = [this]() {
-        pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
-    };
-    cbs.onCommit = [this](const BridgeCommitCommand& cmd) {
-        const int packed = packCommitArg(cmd.hasMarginMode, cmd.marginMode, cmd.hasWavFormat, cmd.wavFormat);
-        pushUiCommand({ UiCommandType::Commit, kParamCommitTrigger, packed, 1.0 });
-    };
-    cbs.onRelease = [this](const BridgeReleaseCommand& cmd) {
-        if (cmd.releaseNow) {
-            pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
-        } else if (cmd.hasAtBeat) {
-            pushUiCommand({ UiCommandType::ScheduleRelease, 0, 0, cmd.atBeat });
-        }
-    };
-    cbs.getStatus = [this]() {
-        return buildBridgeMeta();
-    };
-    (void)bridge_.start(BridgeConfig{}, std::move(cbs));
+    // BitwigBridgeClient is opt-in (kParamBitwigBridge defaults to 0) and is
+    // started on demand via syncBridgeOnMainThread().
     return true;
+}
+
+void RetroCapPlugin::syncBridgeOnMainThread() noexcept {
+    std::lock_guard<std::mutex> lock(bridgeCtrlMutex_);
+    const bool enabled = paramValues_[kParamBitwigBridge].load(std::memory_order_relaxed) >= 0.5;
+    if (enabled && !bridge_.isRunning()) {
+        BridgeCallbacks cbs{};
+        cbs.onTrigger = [this](const BridgeTriggerCommand& cmd) {
+            if (cmd.hasBeats) {
+                pushUiCommand({ UiCommandType::SetParamValue, kParamBeats, 0, static_cast<double>(cmd.beats) });
+            }
+            if (cmd.toggleLast) {
+                pushUiCommand({ UiCommandType::ToggleLastStep, 0, 0, 0.0 });
+            } else if (cmd.hasDelta) {
+                pushUiCommand({ UiCommandType::StepDelta, 0, cmd.delta, 0.0 });
+            } else if (cmd.hasStep) {
+                pushUiCommand({ cmd.selectOnly ? UiCommandType::SelectStep : UiCommandType::TriggerStep,
+                                kParamDivision, cmd.step, 0.0 });
+            }
+        };
+        cbs.onCancel = [this]() {
+            pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
+        };
+        cbs.onCommit = [this](const BridgeCommitCommand& cmd) {
+            const int packed = packCommitArg(cmd.hasMarginMode, cmd.marginMode, cmd.hasWavFormat, cmd.wavFormat);
+            pushUiCommand({ UiCommandType::Commit, kParamCommitTrigger, packed, 1.0 });
+        };
+        cbs.onRelease = [this](const BridgeReleaseCommand& cmd) {
+            if (cmd.releaseNow) {
+                pushUiCommand({ UiCommandType::Cancel, 0, 0, 0.0 });
+            } else if (cmd.hasAtBeat) {
+                pushUiCommand({ UiCommandType::ScheduleRelease, 0, 0, cmd.atBeat });
+            }
+        };
+        cbs.getStatus = [this]() {
+            return buildBridgeMeta();
+        };
+        (void)bridge_.start(BridgeConfig{}, std::move(cbs));
+    } else if (!enabled && bridge_.isRunning()) {
+        bridge_.stop();
+    }
 }
 
 void RetroCapPlugin::queryTrackInfo() noexcept {
@@ -396,6 +415,45 @@ void RetroCapPlugin::pushUiCommand(const UiCommand& cmd) noexcept {
     if (hostParams_ && hostParams_->request_flush) {
         hostParams_->request_flush(host_);
     }
+}
+
+uint64_t RetroCapPlugin::requestDragExport() noexcept {
+    const uint64_t seq = dragReqSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    UiCommand cmd{};
+    cmd.type = UiCommandType::DragExport;
+    cmd.intArg = static_cast<int>(seq & 0x7FFFFFFFu);
+    cmd.doubleArg = static_cast<double>(seq);
+    pushUiCommand(cmd);
+    return seq;
+}
+
+bool RetroCapPlugin::tryConsumeDragExport(uint64_t seq, ExportResult& out) noexcept {
+    if (seq == 0) {
+        return false;
+    }
+    if (dragFailedSeq_.load(std::memory_order_acquire) == seq) {
+        out = ExportResult{};
+        out.success = false;
+        out.purpose = ExportPurpose::DragDrop;
+        out.commitId = seq;
+        out.error = "No captured audio or MIDI to export";
+        return true;
+    }
+    if (dragResultReadySeq_.load(std::memory_order_acquire) == seq) {
+        std::lock_guard<std::mutex> lock(dragResultMutex_);
+        if (lastDragResult_.commitId == seq) {
+            out = lastDragResult_;
+            return true;
+        }
+    }
+    return false;
+}
+
+void RetroCapPlugin::setBitwigBridgeEnabledFromUi(bool enabled) noexcept {
+    const double val = enabled ? 1.0 : 0.0;
+    paramValues_[kParamBitwigBridge].store(val, std::memory_order_relaxed);
+    pushUiCommand({ UiCommandType::SetParamValue, kParamBitwigBridge, 0, val });
+    syncBridgeOnMainThread();
 }
 
 bool RetroCapPlugin::activate(double sampleRate, uint32_t, uint32_t) noexcept {
@@ -453,7 +511,9 @@ const void* RetroCapPlugin::getExtension(const char* id) noexcept {
     return nullptr;
 }
 
-void RetroCapPlugin::onMainThread() noexcept {}
+void RetroCapPlugin::onMainThread() noexcept {
+    syncBridgeOnMainThread();
+}
 
 uint32_t RetroCapPlugin::audioPortsCount(bool) const noexcept { return 1; }
 
@@ -602,6 +662,10 @@ void RetroCapPlugin::applyParamValue(clap_id paramId,
                 engine_.selectStep(engine_.lastStep());
             }
         }
+    } else if (paramId == kParamBitwigBridge) {
+        if (host_ && host_->request_callback) {
+            host_->request_callback(host_);
+        }
     } else {
         syncEngineParams();
     }
@@ -701,11 +765,19 @@ void RetroCapPlugin::drainUiCommands(const clap_output_events_t* outEvents) noex
                 engine_.toggleLoopPlaying();
                 break;
             }
+            case UiCommandType::DragExport: {
+                dragExportRequestedThisBlock_ = true;
+                pendingDragReqSeq_ = static_cast<uint64_t>(std::llround(cmd.doubleArg));
+                break;
+            }
         }
     }
 }
 
 void RetroCapPlugin::paramsFlush(const clap_input_events_t* in, const clap_output_events_t* out) noexcept {
+    if (exportUnpinPending_.exchange(false, std::memory_order_acq_rel)) {
+        engine_.unpinExport();
+    }
     if (in && in->size && in->get) {
         const uint32_t count = in->size(in);
         for (uint32_t i = 0; i < count; ++i) {
@@ -720,9 +792,83 @@ void RetroCapPlugin::paramsFlush(const clap_input_events_t* in, const clap_outpu
         }
     }
     drainUiCommands(out);
+    maybeStartPendingExports();
 }
 
-void RetroCapPlugin::maybeStartCommitExport() noexcept {
+void RetroCapPlugin::maybeStartPendingExports() noexcept {
+    if (dragExportRequestedThisBlock_) {
+        dragExportRequestedThisBlock_ = false;
+        const uint64_t seq = pendingDragReqSeq_;
+        pendingDragReqSeq_ = 0;
+
+        const CaptureExportBounds bounds = engine_.isActive()
+            ? engine_.currentCaptureBounds()
+            : engine_.idleCaptureBounds(engine_.lastStep());
+
+        if (!bounds.valid) {
+            dragFailedSeq_.store(seq, std::memory_order_release);
+        } else {
+            const AudioRingBuffer& ar = engine_.pinAudioForExport();
+            const MidiRingBuffer& mr = engine_.pinMidiForExport();
+
+            const int64_t loopEnd = bounds.loopStartFrame + bounds.loopLengthFrames;
+            bool exportAudio = false;
+            bool exportMidi = false;
+            switch (engine_.params().previewMode) {
+                case PreviewMode::Audio:
+                    exportAudio = true;
+                    break;
+                case PreviewMode::Midi:
+                    exportMidi = true;
+                    break;
+                case PreviewMode::Both:
+                    exportAudio = true;
+                    exportMidi = true;
+                    break;
+                case PreviewMode::Auto:
+                default: {
+                    const bool hasMidi = mr.hasEventsInFrameRange(bounds.loopStartFrame, loopEnd);
+                    const bool hasAudio = ar.peakInRange(bounds.loopStartFrame, loopEnd) > 1e-5f;
+                    if (hasMidi && hasAudio) {
+                        exportAudio = true;
+                        exportMidi = true;
+                    } else if (hasMidi) {
+                        exportMidi = true;
+                    } else {
+                        exportAudio = true;
+                    }
+                    break;
+                }
+            }
+
+            ExportJob job{};
+            job.audioRing = &ar;
+            job.midiRing = &mr;
+            job.bounds = bounds;
+            job.sampleRate = sampleRate_;
+            job.bpm = engine_.clock().bpm();
+            job.timeSigNum = engine_.clock().timeSigNum();
+            job.timeSigDen = engine_.clock().timeSigDen();
+            job.barBeats = engine_.clock().barBeats();
+            job.exportAudio = exportAudio;
+            job.exportMidi = exportMidi;
+            job.marginMode = ExportMarginMode::LoopOnly;
+            job.wavFormat = WavFormat::Float32;
+            job.purpose = ExportPurpose::DragDrop;
+            job.crossfadeMs = engine_.params().crossfadeMs;
+            job.beatsMultiplier = engine_.params().beatsMultiplier;
+            job.rotateToDownbeat = true;
+            job.hostPlaying = engine_.clock().isPlaying();
+            job.hostBeat = engine_.clock().hostBeatAtSample(0);
+            job.commitId = seq;
+
+            if (!exporter_.submitFromAudioThread(job)) {
+                engine_.unpinExport();
+                dragFailedSeq_.store(seq, std::memory_order_release);
+            }
+        }
+    }
+
     if (!commitRequestedThisBlock_) {
         return;
     }
@@ -782,6 +928,9 @@ void RetroCapPlugin::maybeStartCommitExport() noexcept {
     job.exportMidi = exportMidi;
     job.marginMode = pendingCommitMargin_;
     job.wavFormat = pendingCommitWavFormat_;
+    job.purpose = ExportPurpose::BitwigCommit;
+    job.crossfadeMs = engine_.params().crossfadeMs;
+    job.beatsMultiplier = engine_.params().beatsMultiplier;
     job.hostPlaying = engine_.clock().isPlaying();
     job.hostBeat = engine_.clock().hostBeatAtSample(0);
     job.commitId = commitSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -797,22 +946,28 @@ void RetroCapPlugin::publishScopeIfDue(uint32_t framesCount, bool forcePublish) 
     scopeAccumSamples_ += framesCount;
     const bool activeNow = engine_.isActive();
     const bool loopPlayingNow = engine_.isLoopPlaying();
+    const bool bitwigEnabledNow = paramValues_[kParamBitwigBridge].load(std::memory_order_relaxed) >= 0.5;
+    const bool bridgeLinkedNow = bitwigEnabledNow && bridge_.isLinked();
     previewActiveAtomic_.store(activeNow, std::memory_order_relaxed);
     activeStepAtomic_.store(engine_.activeStep(), std::memory_order_relaxed);
     const bool committingNow = committing_.load(std::memory_order_relaxed) ||
                                engine_.hasScheduledRelease() ||
                                (monotonicNowMs() < commitFeedbackUntilMs_.load(std::memory_order_relaxed));
     if (!forcePublish && activeNow == prevPreviewActive_ && loopPlayingNow == prevLoopPlaying_ &&
+        bitwigEnabledNow == prevBitwigBridgeEnabled_ && bridgeLinkedNow == prevBridgeLinked_ &&
         !committingNow && scopeAccumSamples_ < scopeIntervalSamples_) {
         return;
     }
     prevPreviewActive_ = activeNow;
     prevLoopPlaying_ = loopPlayingNow;
+    prevBitwigBridgeEnabled_ = bitwigEnabledNow;
+    prevBridgeLinked_ = bridgeLinkedNow;
     scopeAccumSamples_ = 0;
     const bool latch = paramValues_[kParamLatchMode].load(std::memory_order_relaxed) >= 0.5;
     LogScopeSnapshot& snap = scopeBuffer_.writeBuffer();
     buildLogScopeSnapshot(engine_, latch, snap);
-    snap.bridgeLinked = bridge_.isLinked();
+    snap.bitwigBridgeEnabled = bitwigEnabledNow;
+    snap.bridgeLinked = bridgeLinkedNow;
     snap.committing = committingNow;
     scopeBuffer_.publish();
 }
@@ -943,8 +1098,8 @@ clap_process_status RetroCapPlugin::process(const clap_process_t* proc) noexcept
         }
     }
 
-    // 4. Maybe pin & dispatch zero-copy background Commit export (after processBlock captures current state).
-    maybeStartCommitExport();
+    // 4. Maybe pin & dispatch zero-copy background exports (after processBlock captures current state).
+    maybeStartPendingExports();
 
     // 5. Emit outgoing CLAP note / MIDI events (clamped to valid sample offset order).
     if (proc->out_events && proc->out_events->try_push && numOutMidi > 0) {
@@ -1006,7 +1161,8 @@ bool RetroCapPlugin::stateSave(const clap_ostream_t* stream) const noexcept {
         "\"crossfadeMs\":%.3f,"
         "\"latencyCompMs\":%.3f,"
         "\"bufferSeconds\":%.0f,"
-        "\"latchMode\":%.0f}",
+        "\"latchMode\":%.0f,"
+        "\"bitwigBridge\":%.0f}",
         paramValues_[kParamDivision].load(std::memory_order_relaxed),
         paramValues_[kParamBeats].load(std::memory_order_relaxed),
         paramValues_[kParamShiftBeats].load(std::memory_order_relaxed),
@@ -1017,7 +1173,8 @@ bool RetroCapPlugin::stateSave(const clap_ostream_t* stream) const noexcept {
         paramValues_[kParamCrossfadeMs].load(std::memory_order_relaxed),
         paramValues_[kParamLatencyCompMs].load(std::memory_order_relaxed),
         paramValues_[kParamBufferSeconds].load(std::memory_order_relaxed),
-        paramValues_[kParamLatchMode].load(std::memory_order_relaxed));
+        paramValues_[kParamLatchMode].load(std::memory_order_relaxed),
+        paramValues_[kParamBitwigBridge].load(std::memory_order_relaxed));
     return writeAll(stream, std::string(json));
 }
 
@@ -1048,6 +1205,8 @@ bool RetroCapPlugin::stateLoad(const clap_istream_t* stream) noexcept {
     loadKey("latencyCompMs", kParamLatencyCompMs);
     loadKey("bufferSeconds", kParamBufferSeconds);
     loadKey("latchMode", kParamLatchMode);
+    paramValues_[kParamBitwigBridge].store(0.0, std::memory_order_relaxed);
+    loadKey("bitwigBridge", kParamBitwigBridge);
 
     // Explicitly suppress phantom captures on project reload.
     paramValues_[kParamPreviewActive].store(0.0, std::memory_order_relaxed);
@@ -1057,6 +1216,7 @@ bool RetroCapPlugin::stateLoad(const clap_istream_t* stream) noexcept {
         engine_.cancelPreview();
     }
     syncEngineParams();
+    syncBridgeOnMainThread();
 
     if (hostParams_ && hostParams_->rescan) {
         hostParams_->rescan(host_, CLAP_PARAM_RESCAN_VALUES);

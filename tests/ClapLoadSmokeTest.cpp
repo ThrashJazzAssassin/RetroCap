@@ -125,6 +125,8 @@ int main() {
 
     const clap_plugin_descriptor_t* desc = factory ? factory->get_plugin_descriptor(factory, 0) : nullptr;
     check(desc != nullptr && std::strcmp(desc->id, "com.retrocap.plugin") == 0, "descriptor id");
+    check(desc != nullptr && desc->description != nullptr &&
+          std::strstr(desc->description, "Bitwig") == nullptr, "descriptor is DAW-agnostic");
 
     clap_host_t host{};
     host.clap_version = CLAP_VERSION_INIT;
@@ -155,7 +157,7 @@ int main() {
 
     // Params
     const auto* params = static_cast<const clap_plugin_params_t*>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
-    check(params && params->count(plugin) == 14, "params count == 14");
+    check(params && params->count(plugin) == 15, "params count == 15");
     if (params) {
         char buf[64]{};
         check(params->value_to_text(plugin, 1, 10.0, buf, sizeof(buf)) && std::strcmp(buf, "4 bars") == 0,
@@ -169,6 +171,13 @@ int main() {
               "loop play value_to_text(1) == 'Play'");
         check(params->value_to_text(plugin, 13, 0.0, buf, sizeof(buf)) && std::strcmp(buf, "Pause") == 0,
               "loop play value_to_text(0) == 'Pause'");
+        double bwDefault = 1.0;
+        check(params->get_value(plugin, 14, &bwDefault) && bwDefault == 0.0,
+              "bitwig bridge param defaults to 0.0 (Off)");
+        check(params->value_to_text(plugin, 14, 0.0, buf, sizeof(buf)) && std::strcmp(buf, "Off") == 0,
+              "bitwig bridge value_to_text(0) == 'Off'");
+        check(params->value_to_text(plugin, 14, 1.0, buf, sizeof(buf)) && std::strcmp(buf, "On") == 0,
+              "bitwig bridge value_to_text(1) == 'On'");
     }
 
     // GUI
@@ -193,6 +202,30 @@ int main() {
         double prevActive = 1.0;
         params->get_value(plugin, 0, &prevActive);
         check(prevActive == 0.0, "PreviewActive suppressed to 0 after state load");
+        double bwAfterLoad = 1.0;
+        params->get_value(plugin, 14, &bwAfterLoad);
+        check(bwAfterLoad == 0.0, "BitwigBridge remains 0 after default state load");
+    }
+
+    // Verify BitwigBridge=1 round-trips through state save/load.
+    if (state && params) {
+        MemoryStream msWithBw{ "{\"version\":1,\"bitwigBridge\":1}", 0 };
+        clap_istream_t is{ &msWithBw, memRead };
+        check(state->load(plugin, &is), "state->load(bitwigBridge=1)");
+        double bwVal = 0.0;
+        params->get_value(plugin, 14, &bwVal);
+        check(bwVal == 1.0, "BitwigBridge == 1 after loading state with bitwigBridge=1");
+
+        MemoryStream msSaved{};
+        clap_ostream_t os{ &msSaved, memWrite };
+        check(state->save(plugin, &os), "state->save(bitwigBridge=1)");
+        check(msSaved.data.find("\"bitwigBridge\":1") != std::string::npos,
+              "saved state contains bitwigBridge:1");
+
+        // Restore default Off before exiting.
+        MemoryStream msOff{ "{\"version\":1,\"bitwigBridge\":0}", 0 };
+        clap_istream_t isOff{ &msOff, memRead };
+        check(state->load(plugin, &isOff), "state->load(bitwigBridge=0)");
     }
 
     // Activate & run process() with a trigger param event

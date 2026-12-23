@@ -88,13 +88,16 @@ bool writeWavImpl(const WavWriteParams& params, SampleReader&& readSample, std::
 
     const uint64_t dataBytes64 = static_cast<uint64_t>(params.exportNumFrames) * blockAlign;
     const uint32_t factChunkTotal = isFloat ? (8u + 4u) : 0u;
-    const uint32_t acidChunkTotal = 8u + 24u;
+    const uint32_t bextChunkTotal = params.writeBextChunk ? (8u + 602u) : 0u;
+    const uint32_t acidChunkTotal = params.writeAcidChunk ? (8u + 24u) : 0u;
+    const uint32_t cueChunkTotal = params.writeDownbeatCue ? (8u + 28u) : 0u;
     const bool hasLoop = (params.loopLengthFrames > 0);
     const uint32_t smplDataSize = 36u + (hasLoop ? 24u : 0u);
     const uint32_t smplChunkTotal = 8u + smplDataSize;
     const uint32_t fmtChunkTotal = 8u + 16u;
     const uint64_t dataPad = dataBytes64 & 1u;
-    const uint64_t riffSize64 = 4u + fmtChunkTotal + factChunkTotal + acidChunkTotal + smplChunkTotal +
+    const uint64_t riffSize64 = 4u + fmtChunkTotal + factChunkTotal + bextChunkTotal +
+                                acidChunkTotal + cueChunkTotal + smplChunkTotal +
                                 8u + dataBytes64 + dataPad;
 
     if (riffSize64 > std::numeric_limits<uint32_t>::max()) {
@@ -140,19 +143,65 @@ bool writeWavImpl(const WavWriteParams& params, SampleReader&& readSample, std::
         writeU32LE(os, static_cast<uint32_t>(params.exportNumFrames));
     }
 
-    // 4. acid chunk (24 bytes)
-    const double totalBeats = samplesToBeats(static_cast<double>(params.exportNumFrames), safeBpm, safeSr);
-    const uint32_t numBeats = std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(totalBeats)));
-    os.write("acid", 4);
-    writeU32LE(os, 24u);
-    writeU32LE(os, 0x00000004u); // looping + stretch enabled
-    writeU16LE(os, 60u);        // root note (C3/C4)
-    writeU16LE(os, 0x8000u);    // unknown1
-    writeF32LE(os, 0.0f);       // unknown2
-    writeU32LE(os, numBeats);
-    writeU16LE(os, static_cast<uint16_t>(safeDen));
-    writeU16LE(os, static_cast<uint16_t>(safeNum));
-    writeF32LE(os, static_cast<float>(safeBpm));
+    // 3b. BWF bext chunk (602 bytes, EBU Tech 3285 v1) — optional timeline TimeReference.
+    if (params.writeBextChunk) {
+        std::array<unsigned char, 602> bext{};
+        constexpr const char kDesc[] = "RetroCap loop";
+        constexpr const char kOrig[] = "RetroCap";
+        constexpr const char kDate[] = "2026-01-01";
+        constexpr const char kTime[] = "00:00:00";
+        std::memcpy(bext.data() + 0, kDesc, sizeof(kDesc) - 1);
+        std::memcpy(bext.data() + 256, kOrig, sizeof(kOrig) - 1);
+        std::memcpy(bext.data() + 288, kOrig, sizeof(kOrig) - 1);
+        std::memcpy(bext.data() + 320, kDate, sizeof(kDate) - 1);
+        std::memcpy(bext.data() + 330, kTime, sizeof(kTime) - 1);
+
+        const uint32_t timeRefLo = static_cast<uint32_t>(params.bextTimeReference & 0xFFFFFFFFu);
+        const uint32_t timeRefHi = static_cast<uint32_t>((params.bextTimeReference >> 32) & 0xFFFFFFFFu);
+        bext[338] = static_cast<unsigned char>(timeRefLo & 0xFFu);
+        bext[339] = static_cast<unsigned char>((timeRefLo >> 8) & 0xFFu);
+        bext[340] = static_cast<unsigned char>((timeRefLo >> 16) & 0xFFu);
+        bext[341] = static_cast<unsigned char>((timeRefLo >> 24) & 0xFFu);
+        bext[342] = static_cast<unsigned char>(timeRefHi & 0xFFu);
+        bext[343] = static_cast<unsigned char>((timeRefHi >> 8) & 0xFFu);
+        bext[344] = static_cast<unsigned char>((timeRefHi >> 16) & 0xFFu);
+        bext[345] = static_cast<unsigned char>((timeRefHi >> 24) & 0xFFu);
+        bext[346] = 1u; // BWF Version 1 (uint16 LE)
+        bext[347] = 0u;
+
+        os.write("bext", 4);
+        writeU32LE(os, static_cast<uint32_t>(bext.size()));
+        os.write(reinterpret_cast<const char*>(bext.data()), static_cast<std::streamsize>(bext.size()));
+    }
+
+    // 4. acid chunk (24 bytes) — optional so sub-beat stutter loops aren't forced to >= 1 beat.
+    if (params.writeAcidChunk) {
+        const double totalBeats = samplesToBeats(static_cast<double>(params.exportNumFrames), safeBpm, safeSr);
+        const uint32_t numBeats = std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(totalBeats)));
+        os.write("acid", 4);
+        writeU32LE(os, 24u);
+        writeU32LE(os, 0x00000004u); // looping + stretch enabled
+        writeU16LE(os, 60u);        // root note (C3/C4)
+        writeU16LE(os, 0x8000u);    // unknown1
+        writeF32LE(os, 0.0f);       // unknown2
+        writeU32LE(os, numBeats);
+        writeU16LE(os, static_cast<uint16_t>(safeDen));
+        writeU16LE(os, static_cast<uint16_t>(safeNum));
+        writeF32LE(os, static_cast<float>(safeBpm));
+    }
+
+    // 4b. cue chunk (28 bytes) — optional downbeat marker at sample offset 0.
+    if (params.writeDownbeatCue) {
+        os.write("cue ", 4);
+        writeU32LE(os, 28u);
+        writeU32LE(os, 1u);   // dwCuePoints
+        writeU32LE(os, 1u);   // dwIdentifier
+        writeU32LE(os, 0u);   // dwPosition
+        os.write("data", 4);  // fccChunk
+        writeU32LE(os, 0u);   // dwChunkStart
+        writeU32LE(os, 0u);   // dwBlockStart
+        writeU32LE(os, 0u);   // dwSampleOffset
+    }
 
     // 5. smpl chunk (36 + optional 24 byte loop entry)
     const uint32_t samplePeriodNs = static_cast<uint32_t>(std::max<int64_t>(1, std::llround(1e9 / safeSr)));
@@ -229,8 +278,32 @@ bool writeWavImpl(const WavWriteParams& params, SampleReader&& readSample, std::
 bool writeWavFromRing(const WavWriteParams& params,
                       const AudioRingBuffer& ring,
                       std::string* errorOut) {
+    const int64_t xfadeLen = (params.seamCrossfadeFrames > 0 &&
+                              params.loopStartOffsetFrames == 0 &&
+                              params.loopLengthFrames == params.exportNumFrames &&
+                              params.exportNumFrames > 1)
+        ? std::min(params.seamCrossfadeFrames, params.exportNumFrames / 2)
+        : 0;
+    const int64_t rot = (params.rotationOffsetFrames > 0 && params.exportNumFrames > 0)
+        ? wrapIndex(params.rotationOffsetFrames, params.exportNumFrames)
+        : 0;
+    constexpr double kHalfPi = 1.57079632679489661923;
     return writeWavImpl(params, [&](int64_t relFrame, float& l, float& r) {
-        ring.readSample(params.exportStartFrame + relFrame, l, r);
+        const int64_t origRel = (rot > 0) ? wrapIndex(relFrame + rot, params.exportNumFrames) : relFrame;
+        ring.readSample(params.exportStartFrame + origRel, l, r);
+        if (xfadeLen > 0 && origRel < xfadeLen) {
+            const int64_t postRollFrame = params.exportStartFrame + params.exportNumFrames + origRel;
+            if (ring.hasFrame(postRollFrame)) {
+                float prL = 0.0f;
+                float prR = 0.0f;
+                ring.readSample(postRollFrame, prL, prR);
+                const double t = static_cast<double>(origRel) / static_cast<double>(xfadeLen);
+                const float gIn = static_cast<float>(std::sin(t * kHalfPi));
+                const float gOut = static_cast<float>(std::cos(t * kHalfPi));
+                l = l * gIn + prL * gOut;
+                r = r * gIn + prR * gOut;
+            }
+        }
     }, errorOut);
 }
 

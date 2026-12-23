@@ -35,6 +35,30 @@ int64_t currentEpochMs() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
+std::string sanitizeFilenameToken(const char* raw) {
+    std::string out;
+    if (!raw) {
+        return out;
+    }
+    for (const char* p = raw; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == '/') {
+            out.push_back('-');
+        } else if (c == ' ') {
+            if (!out.empty() && out.back() != '_') {
+                out.push_back('_');
+            }
+        }
+    }
+    while (!out.empty() && out.back() == '_') {
+        out.pop_back();
+    }
+    return out;
+}
+
 } // namespace
 
 CaptureExporter::~CaptureExporter() {
@@ -62,6 +86,7 @@ std::string CaptureExporter::defaultExportDirectory() {
 
 ExportResult CaptureExporter::runJobSync(const ExportJob& job, const std::string& exportDir) {
     ExportResult res{};
+    res.purpose = job.purpose;
     res.commitId = job.commitId;
     res.bpm = (job.bpm > 1.0) ? job.bpm : 120.0;
     res.timeSigNum = (job.timeSigNum > 0) ? job.timeSigNum : 4;
@@ -118,13 +143,62 @@ ExportResult CaptureExporter::runJobSync(const ExportJob& job, const std::string
             break;
     }
 
+    // Snap [exportStart, exportEnd] to an exact integer number of beats (>= 1)
+    // for margined exports so Bitwig's WAV ACID chunk reader does not stretch the
+    // exported audio and shift loop_start / play_start off the grid.
+    // LoopOnly exports preserve exact frame length (including sub-beat stutter loops).
+    if (job.marginMode != ExportMarginMode::LoopOnly) {
+        const int64_t rawFrames = std::max<int64_t>(1, exportEnd - exportStart);
+        const double rawBeats = samplesToBeats(static_cast<double>(rawFrames), res.bpm, safeSr);
+        const int64_t floorBeats = std::max<int64_t>(1, static_cast<int64_t>(std::floor(rawBeats + 1e-9)));
+        const int64_t floorFrames = std::max<int64_t>(
+            1, static_cast<int64_t>(std::llround(beatsToSamples(static_cast<double>(floorBeats), res.bpm, safeSr))));
+        const int64_t preMargin = std::max<int64_t>(0, loopStart - exportStart);
+        const int64_t postMargin = std::max<int64_t>(0, exportEnd - loopEnd);
+        if (rawFrames >= floorFrames && (rawFrames - floorFrames) <= (preMargin + postMargin)) {
+            const int64_t excess = rawFrames - floorFrames;
+            const int64_t trimPost = std::min(excess, postMargin);
+            const int64_t trimPre = excess - trimPost;
+            exportEnd -= trimPost;
+            exportStart += trimPre;
+        } else {
+            const int64_t ceilBeats = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(rawBeats - 1e-9)));
+            const int64_t ceilFrames = std::max<int64_t>(
+                1, static_cast<int64_t>(std::llround(beatsToSamples(static_cast<double>(ceilBeats), res.bpm, safeSr))));
+            if (exportStart + ceilFrames >= loopEnd) {
+                exportEnd = exportStart + ceilFrames;
+            } else {
+                const int64_t nextFrames = std::max<int64_t>(
+                    1, static_cast<int64_t>(std::llround(beatsToSamples(static_cast<double>(ceilBeats + 1), res.bpm, safeSr))));
+                exportEnd = exportStart + nextFrames;
+            }
+        }
+    }
+
     const int64_t exportNumFrames = std::max<int64_t>(1, exportEnd - exportStart);
     const int64_t loopStartOffsetFrames = std::clamp<int64_t>(loopStart - exportStart, 0, exportNumFrames - 1);
 
-    res.loopStartBeats = samplesToBeats(static_cast<double>(loopStartOffsetFrames), res.bpm, safeSr);
-    res.loopLengthBeats = samplesToBeats(static_cast<double>(loopLen), res.bpm, safeSr);
-    res.playStartOffsetBeats = job.bounds.playStartOffsetBeats;
-    res.playStartBeats = res.loopStartBeats + res.playStartOffsetBeats;
+    int64_t rotFrames = 0;
+    if (job.marginMode == ExportMarginMode::LoopOnly &&
+        job.rotateToDownbeat &&
+        job.bounds.playStartOffsetBeats > 1e-9 &&
+        exportNumFrames > 1) {
+        rotFrames = wrapIndex(
+            static_cast<int64_t>(std::llround(beatsToSamples(job.bounds.playStartOffsetBeats, res.bpm, safeSr))),
+            exportNumFrames);
+    }
+
+    if (rotFrames > 0) {
+        res.loopStartBeats = 0.0;
+        res.loopLengthBeats = samplesToBeats(static_cast<double>(loopLen), res.bpm, safeSr);
+        res.playStartOffsetBeats = 0.0;
+        res.playStartBeats = 0.0;
+    } else {
+        res.loopStartBeats = samplesToBeats(static_cast<double>(loopStartOffsetFrames), res.bpm, safeSr);
+        res.loopLengthBeats = samplesToBeats(static_cast<double>(loopLen), res.bpm, safeSr);
+        res.playStartOffsetBeats = job.bounds.playStartOffsetBeats;
+        res.playStartBeats = res.loopStartBeats + res.playStartOffsetBeats;
+    }
 
     const std::string targetDir = exportDir.empty() ? defaultExportDirectory() : exportDir;
     std::error_code ec;
@@ -134,10 +208,22 @@ ExportResult CaptureExporter::runJobSync(const ExportJob& job, const std::string
         return res;
     }
 
-    char baseName[64];
-    std::snprintf(baseName, sizeof(baseName), "retrocap_%lld_%llu",
-                  static_cast<long long>(currentEpochMs()),
-                  static_cast<unsigned long long>(job.commitId));
+    char baseName[128];
+    if (job.purpose == ExportPurpose::DragDrop) {
+        char stepBuf[32]{};
+        formatStepLabel(job.bounds.step, job.beatsMultiplier, stepBuf, sizeof(stepBuf));
+        const std::string cleanStep = sanitizeFilenameToken(stepBuf);
+        const int intBpm = static_cast<int>(std::llround(res.bpm));
+        std::snprintf(baseName, sizeof(baseName), "RetroCap_%s_%dbpm_%lld_%llu",
+                      cleanStep.empty() ? "loop" : cleanStep.c_str(),
+                      intBpm,
+                      static_cast<long long>(currentEpochMs()),
+                      static_cast<unsigned long long>(job.commitId));
+    } else {
+        std::snprintf(baseName, sizeof(baseName), "retrocap_%lld_%llu",
+                      static_cast<long long>(currentEpochMs()),
+                      static_cast<unsigned long long>(job.commitId));
+    }
     const std::filesystem::path basePath = std::filesystem::path(targetDir) / baseName;
 
     std::string ioErr;
@@ -157,6 +243,23 @@ ExportResult CaptureExporter::runJobSync(const ExportJob& job, const std::string
         wp.exportNumFrames = exportNumFrames;
         wp.loopStartOffsetFrames = loopStartOffsetFrames;
         wp.loopLengthFrames = loopLen;
+        if (job.marginMode == ExportMarginMode::LoopOnly) {
+            wp.seamCrossfadeFrames = (job.crossfadeMs > 0.0)
+                ? static_cast<int64_t>(std::llround(safeSr * (job.crossfadeMs / 1000.0)))
+                : 0;
+            const double totalBeats = samplesToBeats(static_cast<double>(exportNumFrames), res.bpm, safeSr);
+            wp.writeAcidChunk = (totalBeats >= 0.999 && std::fabs(totalBeats - std::round(totalBeats)) < 0.02);
+        }
+        wp.rotationOffsetFrames = rotFrames;
+        if (job.purpose == ExportPurpose::DragDrop) {
+            wp.writeBextChunk = true;
+            const double startHostBeat = job.bounds.hostLoopStartBeat +
+                                         (rotFrames > 0 ? job.bounds.playStartOffsetBeats : 0.0);
+            wp.bextTimeReference = (startHostBeat > 0.0)
+                ? static_cast<uint64_t>(std::llround(beatsToSamples(startHostBeat, res.bpm, safeSr)))
+                : 0u;
+            wp.writeDownbeatCue = true;
+        }
 
         if (!writeWavFromRing(wp, *job.audioRing, &ioErr)) {
             res.error = ioErr;
@@ -180,6 +283,7 @@ ExportResult CaptureExporter::runJobSync(const ExportJob& job, const std::string
         mp.exportStartFrame = exportStart;
         mp.exportNumFrames = exportNumFrames;
         mp.ppqn = 960;
+        mp.rotationOffsetFrames = rotFrames;
 
         if (!writeMidiFromRing(mp, *job.midiRing, &ioErr)) {
             res.error = ioErr;
@@ -268,31 +372,39 @@ void CaptureExporter::workerLoop() {
             }
 
             jobInFlight_.store(false, std::memory_order_release);
-            // If queue appears empty after popping, clear busy flag.
-            ExportJob probe{};
-            if (!queue_.pop(probe)) {
-                busy_.store(false, std::memory_order_release);
-            } else {
-                // Re-run probed job immediately in next cycle.
-                jobInFlight_.store(true, std::memory_order_release);
-                const ExportResult nextRes = runJobSync(probe, dir);
-                if (unpinCb) {
-                    unpinCb();
-                }
-                if (doneCb) {
-                    doneCb(nextRes);
-                }
-                jobInFlight_.store(false, std::memory_order_release);
-                busy_.store(false, std::memory_order_release);
-            }
             continue;
         }
 
+        busy_.store(false, std::memory_order_release);
         if (!running_.load(std::memory_order_acquire)) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+}
+
+std::string sanitizeFilenameToken(const char* raw) {
+    std::string out;
+    if (!raw) {
+        return out;
+    }
+    for (const char* p = raw; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == '/') {
+            out.push_back('-');
+        } else if (c == ' ') {
+            if (!out.empty() && out.back() != '_') {
+                out.push_back('_');
+            }
+        }
+    }
+    while (!out.empty() && out.back() == '_') {
+        out.pop_back();
+    }
+    return out;
 }
 
 } // namespace retrocap

@@ -12,6 +12,7 @@
 
 #include "clap/RetroCapPlugin.h"
 #include "dsp/LogScope.h"
+#include "ui/OsFileDrag.h"
 #include "ui/UiLayout.h"
 
 namespace retrocap {
@@ -30,9 +31,10 @@ public:
                 const LogScopeSnapshot& scope,
                 const TrackBadgeInfo& track,
                 float dpiScale,
-                UiHitZone hoverZone) noexcept;
+                UiHitZone hoverZone,
+                DragUiState dragState) noexcept;
 
-    static UiLayout computeLayout(float dipW, float dipH) noexcept;
+    static UiLayout computeLayout(float dipW, float dipH, bool showBitwigCommit = false) noexcept;
     static UiHitZone hitTest(const UiLayout& layout, float dipX, float dipY) noexcept;
     static int beatsSliderValueAtX(const UiLayout& layout, float dipX) noexcept;
 
@@ -43,6 +45,10 @@ private:
                   bool active,
                   bool hovered,
                   D2D1_COLOR_F activeColor) noexcept;
+    void drawDragExportPill(const D2D1_RECT_F& rect,
+                            DragUiState dragState,
+                            bool hasLoop,
+                            bool hovered) noexcept;
     void drawPlayPausePill(const D2D1_RECT_F& rect,
                            bool previewActive,
                            bool loopPlaying,

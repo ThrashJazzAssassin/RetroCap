@@ -5,8 +5,10 @@
 #include "ui/LogAxis.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include <X11/Xlib.h>
 
@@ -18,6 +20,15 @@
 #undef Always
 
 namespace retrocap {
+
+namespace {
+
+int64_t guiNowMs() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+} // namespace
 
 X11GuiHost::X11GuiHost(RetroCapPlugin* plugin)
     : plugin_(plugin) {}
@@ -129,6 +140,13 @@ void X11GuiHost::destroy() noexcept {
     dragStartedFromIdle_ = false;
     draggingShift_ = false;
     draggingBeats_ = false;
+    draggingExport_ = false;
+    dragThresholdMet_ = false;
+    dragExportLaunched_ = false;
+    pendingDragSeq_ = 0;
+    pendingClickSeq_ = 0;
+    dragUiState_ = DragUiState::Idle;
+    dragFeedbackUntilMs_ = 0;
     dragLastStep_ = -1;
 }
 
@@ -222,6 +240,51 @@ void X11GuiHost::onFd(int fd, clap_posix_fd_flags_t) noexcept {
     }
 }
 
+void X11GuiHost::setDragFeedback(DragUiState state, int64_t durationMs) noexcept {
+    dragUiState_ = state;
+    dragFeedbackUntilMs_ = (durationMs > 0) ? (guiNowMs() + durationMs) : 0;
+    renderNow();
+}
+
+void X11GuiHost::tryLaunchOsDrag() noexcept {
+    if (!plugin_ || !draggingExport_ || dragExportLaunched_ || pendingDragSeq_ == 0) {
+        return;
+    }
+    ExportResult res{};
+    if (!plugin_->tryConsumeDragExport(pendingDragSeq_, res)) {
+        return;
+    }
+
+    pendingDragSeq_ = 0;
+    draggingExport_ = false;
+    dragThresholdMet_ = false;
+    dragExportLaunched_ = true;
+
+    std::vector<std::string> paths;
+    if (res.success) {
+        if (res.hasAudio && !res.audioPath.empty()) {
+            paths.push_back(res.audioPath);
+        }
+        if (res.hasMidi && !res.midiPath.empty()) {
+            paths.push_back(res.midiPath);
+        }
+    }
+
+    if (paths.empty()) {
+        dragExportLaunched_ = false;
+        setDragFeedback(DragUiState::Empty, 900);
+        return;
+    }
+
+    const FileDragOutcome outcome = startOsFileDragX11(display_, window_, paths);
+    dragExportLaunched_ = false;
+    if (outcome == FileDragOutcome::Dropped) {
+        setDragFeedback(DragUiState::Dropped, 900);
+    } else {
+        setDragFeedback(DragUiState::Idle, 0);
+    }
+}
+
 void X11GuiHost::onTimer(clap_id timerId) noexcept {
     if (timerId != timerId_ || !visible_) {
         return;
@@ -229,6 +292,23 @@ void X11GuiHost::onTimer(clap_id timerId) noexcept {
     pumpEvents();
     if (plugin_) {
         plugin_->consumeScope(cachedScope_);
+        if (dragFeedbackUntilMs_ != 0 && guiNowMs() >= dragFeedbackUntilMs_) {
+            dragFeedbackUntilMs_ = 0;
+            if (!draggingExport_ && pendingClickSeq_ == 0) {
+                dragUiState_ = DragUiState::Idle;
+            }
+        }
+        if (draggingExport_ && dragThresholdMet_) {
+            tryLaunchOsDrag();
+        }
+        if (pendingClickSeq_ != 0) {
+            ExportResult res{};
+            if (plugin_->tryConsumeDragExport(pendingClickSeq_, res)) {
+                pendingClickSeq_ = 0;
+                const bool hasFiles = res.success && (!res.audioPath.empty() || !res.midiPath.empty());
+                setDragFeedback(hasFiles ? DragUiState::Saved : DragUiState::Empty, 900);
+            }
+        }
     }
     renderNow();
 }
@@ -237,7 +317,7 @@ void X11GuiHost::renderNow() noexcept {
     if (!display_ || !window_ || !plugin_) {
         return;
     }
-    renderer_.render(cachedScope_, plugin_->trackBadge(), dpiScale_, hoverZone_);
+    renderer_.render(cachedScope_, plugin_->trackBadge(), dpiScale_, hoverZone_, dragUiState_);
     XFlush(display_);
 }
 
@@ -310,7 +390,8 @@ void X11GuiHost::onMouseDown(float dipX, float dipY, bool rightButton, unsigned 
         return;
     }
     const UiLayout layout = computeUiLayout(static_cast<float>(width_) / dpiScale_,
-                                            static_cast<float>(height_) / dpiScale_);
+                                            static_cast<float>(height_) / dpiScale_,
+                                            cachedScope_.bitwigBridgeEnabled);
     const UiHitZone zone = hitTestUiLayout(layout, dipX, dipY);
 
     if (rightButton) {
@@ -380,8 +461,24 @@ void X11GuiHost::onMouseDown(float dipX, float dipY, bool rightButton, unsigned 
             plugin_->pushUiCommand({ UiCommandType::SetParamValue, kParamThru, 0, (cur >= 0.5) ? 0.0 : 1.0 });
             break;
         }
-        case UiHitZone::BtnCommit: {
+        case UiHitZone::BtnDragExport: {
+            pendingClickSeq_ = 0;
+            pendingDragSeq_ = plugin_->requestDragExport();
+            draggingExport_ = true;
+            dragThresholdMet_ = false;
+            dragExportLaunched_ = false;
+            dragStartX_ = dipX;
+            dragStartY_ = dipY;
+            setDragFeedback(DragUiState::Exporting, 0);
+            break;
+        }
+        case UiHitZone::BtnBitwigCommit: {
             plugin_->pushUiCommand({ UiCommandType::Commit, kParamCommitTrigger, 0, 1.0 });
+            break;
+        }
+        case UiHitZone::BtnBitwigToggle: {
+            const bool cur = plugin_->paramValueAtomic(kParamBitwigBridge) >= 0.5;
+            plugin_->setBitwigBridgeEnabledFromUi(!cur);
             break;
         }
         case UiHitZone::StripMain: {
@@ -411,8 +508,21 @@ void X11GuiHost::onMouseMove(float dipX, float dipY) noexcept {
         return;
     }
     const UiLayout layout = computeUiLayout(static_cast<float>(width_) / dpiScale_,
-                                            static_cast<float>(height_) / dpiScale_);
+                                            static_cast<float>(height_) / dpiScale_,
+                                            cachedScope_.bitwigBridgeEnabled);
     hoverZone_ = hitTestUiLayout(layout, dipX, dipY);
+
+    if (draggingExport_) {
+        const float dx = dipX - dragStartX_;
+        const float dy = dipY - dragStartY_;
+        if (!dragThresholdMet_ && std::hypot(dx, dy) >= 4.0f) {
+            dragThresholdMet_ = true;
+        }
+        if (dragThresholdMet_) {
+            tryLaunchOsDrag();
+        }
+        return;
+    }
 
     if (draggingBeats_) {
         const int next = beatsSliderValueAtX(layout, dipX);
@@ -438,6 +548,23 @@ void X11GuiHost::onMouseMove(float dipX, float dipY) noexcept {
 }
 
 void X11GuiHost::onMouseUp() noexcept {
+    if (draggingExport_) {
+        if (!dragExportLaunched_) {
+            pendingClickSeq_ = pendingDragSeq_;
+            pendingDragSeq_ = 0;
+            if (pendingClickSeq_ != 0 && plugin_) {
+                ExportResult res{};
+                if (plugin_->tryConsumeDragExport(pendingClickSeq_, res)) {
+                    pendingClickSeq_ = 0;
+                    const bool hasFiles = res.success && (!res.audioPath.empty() || !res.midiPath.empty());
+                    setDragFeedback(hasFiles ? DragUiState::Saved : DragUiState::Empty, 900);
+                }
+            }
+        }
+        draggingExport_ = false;
+        dragThresholdMet_ = false;
+        dragExportLaunched_ = false;
+    }
     if (draggingMain_ && plugin_) {
         const bool latch = plugin_->paramValueAtomic(kParamLatchMode) >= 0.5;
         if (!latch && dragStartedFromIdle_ && !cachedScope_.captureFrozen) {
@@ -456,7 +583,8 @@ void X11GuiHost::onDoubleClick(float dipX, float dipY) noexcept {
         return;
     }
     const UiLayout layout = computeUiLayout(static_cast<float>(width_) / dpiScale_,
-                                            static_cast<float>(height_) / dpiScale_);
+                                            static_cast<float>(height_) / dpiScale_,
+                                            cachedScope_.bitwigBridgeEnabled);
     const UiHitZone zone = hitTestUiLayout(layout, dipX, dipY);
     if (zone == UiHitZone::StripShiftRail) {
         plugin_->pushUiCommand({ UiCommandType::SetShiftBeats, kParamShiftBeats, 0, 0.0 });
@@ -471,7 +599,8 @@ void X11GuiHost::onMouseWheel(float dipX, float dipY, int delta) noexcept {
     }
     const int dir = (delta > 0) ? 1 : -1;
     const UiLayout layout = computeUiLayout(static_cast<float>(width_) / dpiScale_,
-                                            static_cast<float>(height_) / dpiScale_);
+                                            static_cast<float>(height_) / dpiScale_,
+                                            cachedScope_.bitwigBridgeEnabled);
     const UiHitZone zone = hitTestUiLayout(layout, dipX, dipY);
 
     if (zone == UiHitZone::SliderBeats) {

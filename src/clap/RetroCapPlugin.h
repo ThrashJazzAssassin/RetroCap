@@ -37,7 +37,8 @@ enum class UiCommandType : uint8_t {
     Commit = 6,
     ScheduleRelease = 7,
     ToggleLastStep = 8,
-    TogglePlayPause = 9
+    TogglePlayPause = 9,
+    DragExport = 10
 };
 
 struct UiCommand {
@@ -66,6 +67,9 @@ public:
 
     // Called from UI thread (lock-free).
     void pushUiCommand(const UiCommand& cmd) noexcept;
+    uint64_t requestDragExport() noexcept;
+    bool tryConsumeDragExport(uint64_t seq, ExportResult& out) noexcept;
+    void setBitwigBridgeEnabledFromUi(bool enabled) noexcept;
     bool consumeScope(LogScopeSnapshot& out) noexcept { return scopeBuffer_.consume(out); }
     const LogScopeSnapshot& latestScope() const noexcept { return scopeBuffer_.latestRead(); }
     TrackBadgeInfo trackBadge() const noexcept;
@@ -116,7 +120,8 @@ private:
     void syncEngineParams() noexcept;
     void publishScopeIfDue(uint32_t framesCount, bool forcePublish) noexcept;
     BridgeInstanceMeta buildBridgeMeta() const noexcept;
-    void maybeStartCommitExport() noexcept;
+    void syncBridgeOnMainThread() noexcept;
+    void maybeStartPendingExports() noexcept;
 
     const clap_host_t* host_ = nullptr;
     const clap_host_params_t* hostParams_ = nullptr;
@@ -138,11 +143,19 @@ private:
 
     CaptureExporter exporter_{};
     BitwigBridgeClient bridge_{};
+    std::mutex bridgeCtrlMutex_;
     std::atomic<bool> exportUnpinPending_{ false };
     std::atomic<bool> committing_{ false };
     std::atomic<uint64_t> commitSeq_{ 0 };
     std::atomic<int64_t> commitFeedbackUntilMs_{ 0 };
     bool commitRequestedThisBlock_ = false;
+    bool dragExportRequestedThisBlock_ = false;
+    uint64_t pendingDragReqSeq_ = 0;
+    std::atomic<uint64_t> dragReqSeq_{ 0 };
+    std::atomic<uint64_t> dragResultReadySeq_{ 0 };
+    std::atomic<uint64_t> dragFailedSeq_{ 0 };
+    std::mutex dragResultMutex_;
+    ExportResult lastDragResult_{};
     ExportMarginMode pendingCommitMargin_ = ExportMarginMode::Full;
     WavFormat pendingCommitWavFormat_ = WavFormat::Float32;
     std::string instanceId_;
@@ -152,6 +165,8 @@ private:
     uint32_t scopeIntervalSamples_ = 800; // ~60 Hz at 48 kHz
     bool prevPreviewActive_ = false;
     bool prevLoopPlaying_ = false;
+    bool prevBitwigBridgeEnabled_ = false;
+    bool prevBridgeLinked_ = false;
     bool isActive_ = false;
 
     // Pre-allocated scratch buffers for zero-allocation process().

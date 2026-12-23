@@ -27,7 +27,8 @@ enum ParamId : clap_id {
     kParamLatchMode = 11,
     kParamCommitTrigger = 12,
     kParamLoopPlaying = 13,
-    kParamCount = 14
+    kParamBitwigBridge = 14,
+    kParamCount = 15
 };
 
 struct ParamMeta {
@@ -78,11 +79,14 @@ inline const std::array<ParamMeta, kParamCount>& paramMetadataTable() noexcept {
         { kParamLatchMode, "Latch Mode", "Transport",
           CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM | CLAP_PARAM_IS_AUTOMATABLE,
           0.0, 1.0, 1.0 },
-        { kParamCommitTrigger, "Commit Trigger", "Bridge",
+        { kParamCommitTrigger, "Commit Trigger", "Bitwig",
           CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
           0.0, 1.0, 0.0 },
         { kParamLoopPlaying, "Loop Play", "Transport",
           CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_REQUIRES_PROCESS,
+          0.0, 1.0, 0.0 },
+        { kParamBitwigBridge, "Bitwig Bridge", "Bitwig",
+          CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
           0.0, 1.0, 0.0 },
     }};
     return kTable;
@@ -116,6 +120,7 @@ inline bool formatParamValue(clap_id id, double value, char* buf, uint32_t cap) 
         case kParamPreviewActive:
         case kParamThru:
         case kParamCommitTrigger:
+        case kParamBitwigBridge:
             std::snprintf(buf, cap, "%s", (v >= 0.5) ? "On" : "Off");
             return true;
         case kParamDivision:

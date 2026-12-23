@@ -17,6 +17,7 @@ struct MidiWriteParams {
     int64_t exportStartFrame = 0;
     int64_t exportNumFrames = 0;
     uint16_t ppqn = 960;
+    int64_t rotationOffsetFrames = 0;
 };
 
 bool writeMidiFromRing(const MidiWriteParams& params,

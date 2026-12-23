@@ -43,6 +43,7 @@ struct LogScopeSnapshot {
     bool previewingMidi = false;
     bool thru = false;
     bool latchMode = true;
+    bool bitwigBridgeEnabled = false;
     bool bridgeLinked = false;
     bool committing = false;
     int activeStep = -1;

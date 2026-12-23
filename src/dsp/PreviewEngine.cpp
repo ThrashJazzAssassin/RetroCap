@@ -242,6 +242,37 @@ CaptureExportBounds PreviewEngine::currentCaptureBounds() const noexcept {
     return b;
 }
 
+CaptureExportBounds PreviewEngine::idleCaptureBounds(int step) const noexcept {
+    CaptureExportBounds b{};
+    const AudioRingBuffer& ar = audioRings_.activeReadRing();
+    if (ar.validFrames() <= 0 || audioRings_.capacityFrames() <= 1) {
+        return b;
+    }
+    const int s = clampLadderStep(step);
+    const double lenBeats = stepLengthBeats(s, params_.beatsMultiplier, clock_.barBeats());
+    int64_t lenFrames = std::max<int64_t>(1, static_cast<int64_t>(std::llround(
+        beatsToSamples(lenBeats, clock_.bpm(), sampleRate_))));
+    const int64_t maxLen = std::max<int64_t>(1, audioRings_.capacityFrames() - 1);
+    lenFrames = std::min(lenFrames, maxLen);
+
+    const int64_t endFrame = ar.writeFrame();
+    const int64_t startFrame = endFrame - lenFrames;
+    const int64_t currentFrame = clock_.totalFrames();
+    const double currentContBeat = clock_.continuousBeats();
+    const double endHostBeat = computeAnchorHostBeat(endFrame, startFrame, currentFrame, currentContBeat);
+
+    b.loopStartFrame = startFrame;
+    b.loopLengthFrames = lenFrames;
+    b.loopLengthBeats = samplesToBeats(static_cast<double>(lenFrames), clock_.bpm(), sampleRate_);
+    b.loopStartBeats = samplesToBeats(static_cast<double>(startFrame), clock_.bpm(), sampleRate_);
+    b.hostLoopStartBeat = endHostBeat - b.loopLengthBeats;
+    b.playStartOffsetBeats = computeInternalBarPlayStartOffset(b.hostLoopStartBeat, b.loopLengthBeats, clock_.barBeats());
+    b.playStartBeats = b.loopStartBeats + b.playStartOffsetBeats;
+    b.step = s;
+    b.valid = true;
+    return b;
+}
+
 const AudioRingBuffer& PreviewEngine::pinAudioForExport() noexcept {
     const int64_t frame = clock_.totalFrames();
     midiRings_.pinForExport();

@@ -86,8 +86,16 @@ RC_TEST(InternalBarPlayStartAlignment) {
     // Already on bar downbeat: [12.0 .. 20.0) -> 12.0
     RC_EXPECT_NEAR(computeInternalBarPlayStart(12.0, 8.0, 4.0), 12.0, 1e-9);
 
-    // Sub-bar with no internal bar downbeat: [1.0 .. 2.0) -> fallback 1.0
+    // Sub-bar with no internal bar downbeat: aligns to loopLength if it divides barBeats, else beat grid.
     RC_EXPECT_NEAR(computeInternalBarPlayStart(1.0, 1.0, 4.0), 1.0, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStart(1.3, 2.0, 4.0), 2.0, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStartOffset(1.3, 2.0, 4.0), 0.7, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStart(1.7, 1.0, 4.0), 2.0, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStartOffset(1.7, 1.0, 4.0), 0.3, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStart(1.1, 0.5, 4.0), 1.5, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStartOffset(1.1, 0.5, 4.0), 0.4, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStart(0.4, 3.0, 4.0), 1.0, 1e-9);
+    RC_EXPECT_NEAR(computeInternalBarPlayStartOffset(0.4, 3.0, 4.0), 0.6, 1e-9);
 
     // 3/4 time: [4.0 .. 10.0) -> first multiple of 3 inside is 6.0
     RC_EXPECT_NEAR(computeInternalBarPlayStart(4.0, 6.0, 3.0), 6.0, 1e-9);

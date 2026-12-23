@@ -23,6 +23,12 @@ struct WavWriteParams {
     int64_t exportNumFrames = 0;
     int64_t loopStartOffsetFrames = 0;
     int64_t loopLengthFrames = 0;
+    int64_t seamCrossfadeFrames = 0;
+    bool writeAcidChunk = true;
+    int64_t rotationOffsetFrames = 0;
+    bool writeBextChunk = false;
+    uint64_t bextTimeReference = 0;
+    bool writeDownbeatCue = false;
 };
 
 bool writeWavFromRing(const WavWriteParams& params,

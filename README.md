@@ -12,6 +12,8 @@ Built with only header-only [`free-audio/clap`](https://github.com/free-audio/cl
 - **Signal-Aware Audio + MIDI Output:** Transparent unity passthrough when idle; auto-detects Audio, MIDI, or both during preview (`Auto / A / M / A+M` override + `Thru` toggle). Balanced MIDI note flushing prevents stuck notes on wrap, resize, shift, or release.
 - **Real Post-Roll Equal-Power Seam Crossfade:** Configurable `0..500 ms` crossfade using real recorded post-roll audio plus `20 ms` de-click fades on engage/resize/shift/release.
 - **Right-to-Left 64-Bar Logarithmic Waveform + MIDI Piano-Roll:** Perceptual μ-law waveform and auto-fitted newest-wins MIDI overlay with ~25% width dedicated to the most recent bar (`NOW` on the right). Visual freezes immediately at capture point.
+- **Universal Drag-and-Drop Loop Export:** Works in any CLAP host with zero companion extensions. Drag the **Drag** pill directly into your DAW timeline, browser, or OS folder to export the exact current loop (`.wav` / `.mid`, or both based on `Auto / A / M / A+M`). Loops are automatically **bar-aligned** (rotated so sample 0 / tick 0 is Beat 1) with the post-roll seam crossfade baked in, plus **ACID**, **BWF `bext`**, and **`cue `** downbeat metadata embedded in the WAV.
+- **Optional Bitwig Studio Clip Creation:** Bitwig integration is off by default (no background socket or polling). Toggle the compact **BW** pill on the far right edge to connect to the optional Bitwig mod and reveal the **→Clip** action.
 - **Non-Toggling Left Click:** Left-clicking length pills or the strip starts or resizes the loop without accidentally cancelling an active/frozen capture. Right-click or click **Cancel** to return to live passthrough.
 
 ## Installation
@@ -35,6 +37,8 @@ Rescan plugins in your CLAP host (Bitwig Studio, REAPER, etc.).
 | `Latch / Hold` | Latch preview on click, or hold-to-loop when starting from idle |
 | `Thru` | Pass live Audio & MIDI through alongside preview |
 | `15ms` | Scroll wheel adjusts post-roll seam crossfade (`0..500 ms`) |
+| `Drag` | Default export: drag the exact current loop (`.wav` / `.mid`) straight into any CLAP host or folder (click saves a file) |
+| `BW` / `→Clip` | Optional Bitwig Studio integration toggle (off by default); when enabled, reveals `→Clip` to commit directly to Bitwig |
 | Main Strip | Click/drag to select or resize loop length (never cancels an active/frozen loop) |
 | Window Shift Rail | Drag horizontally for phase-locked Window Shift; double-click/right-click resets to `0.00 bt`; wheel shifts `±0.5 bt` |
 

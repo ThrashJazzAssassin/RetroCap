@@ -2,6 +2,7 @@
 
 #include "clap/RetroCapPlugin.h"
 #include "dsp/LogScope.h"
+#include "ui/OsFileDrag.h"
 #include "ui/UiLayout.h"
 
 #include <cstdint>
@@ -24,7 +25,8 @@ public:
     void render(const LogScopeSnapshot& scope,
                 const TrackBadgeInfo& track,
                 float dpiScale,
-                UiHitZone hoverZone) noexcept;
+                UiHitZone hoverZone,
+                DragUiState dragState) noexcept;
 
 private:
     struct Rgba {
@@ -39,6 +41,10 @@ private:
                   bool active,
                   bool hovered,
                   Rgba activeColor) noexcept;
+    void drawDragExportPill(const UiRect& rect,
+                            DragUiState dragState,
+                            bool hasLoop,
+                            bool hovered) noexcept;
     void drawPlayPausePill(const UiRect& rect,
                            bool previewActive,
                            bool loopPlaying,

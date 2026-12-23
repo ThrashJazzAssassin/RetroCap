@@ -48,8 +48,11 @@ inline double samplesToBeats(double samples, double bpm, double sampleRate) {
     return samples * (safeBpm / (60.0 * safeSr));
 }
 
-// First bar downbeat inside [loopStartBeats, loopStartBeats + loopLengthBeats).
-// Falls back to loopStartBeats if no bar downbeat lies inside the loop.
+// First aligned downbeat inside [loopStartBeats, loopStartBeats + loopLengthBeats).
+// For bar-or-longer loops (and sub-bar loops that cross a bar line), aligns to barBeats.
+// For sub-bar loops with no internal bar downbeat, aligns to the loop length if it evenly
+// divides barBeats, or otherwise to the quarter-note beat grid.
+// Falls back to loopStartBeats if no grid line lies inside the loop.
 inline double computeInternalBarPlayStart(double loopStartBeats,
                                           double loopLengthBeats,
                                           double barBeats) {
@@ -61,6 +64,22 @@ inline double computeInternalBarPlayStart(double loopStartBeats,
     if (candidate >= loopStartBeats - kEps &&
         candidate < loopStartBeats + loopLengthBeats - kEps) {
         return candidate;
+    }
+    // Step 2: sub-bar alignment when no bar downbeat lies inside the loop.
+    const double ratio = barBeats / loopLengthBeats;
+    const double rounded = std::round(ratio);
+    if (rounded >= 2.0 && std::fabs(ratio - rounded) < 1e-4) {
+        const double subCand = std::ceil((loopStartBeats - kEps) / loopLengthBeats) * loopLengthBeats;
+        if (subCand >= loopStartBeats - kEps &&
+            subCand < loopStartBeats + loopLengthBeats - kEps) {
+            return subCand;
+        }
+    } else {
+        const double beatCand = std::ceil(loopStartBeats - kEps);
+        if (beatCand >= loopStartBeats - kEps &&
+            beatCand < loopStartBeats + loopLengthBeats - kEps) {
+            return beatCand;
+        }
     }
     return loopStartBeats;
 }

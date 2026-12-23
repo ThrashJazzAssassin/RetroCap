@@ -51,6 +51,7 @@ add_library(RetroCapIo STATIC
     src/io/MidiFileWriter.cpp
     src/io/CaptureExporter.h
     src/io/CaptureExporter.cpp
+    src/ui/OsFileDrag.h
     src/bridge/BitwigBridgeClient.h
     src/bridge/BitwigBridgeClient.cpp
 )
@@ -90,6 +91,7 @@ if(EXISTS "${CLAP_INCLUDE_DIR}/clap/clap.h")
 
     if(WIN32)
         list(APPEND RETROCAP_PLUGIN_SOURCES
+            src/ui/OsFileDragWin32.cpp
             src/ui/D2DRenderer.h
             src/ui/D2DRenderer.cpp
             src/ui/Win32GuiHost.h
@@ -100,6 +102,7 @@ if(EXISTS "${CLAP_INCLUDE_DIR}/clap/clap.h")
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
         list(APPEND RETROCAP_PLUGIN_SOURCES
+            src/ui/OsFileDragX11.cpp
             src/ui/CairoRenderer.h
             src/ui/CairoRenderer.cpp
             src/ui/X11GuiHost.h
@@ -134,6 +137,7 @@ if(EXISTS "${CLAP_INCLUDE_DIR}/clap/clap.h")
         target_link_libraries(RetroCap PRIVATE
             d2d1
             dwrite
+            ole32
             user32
             gdi32
         )

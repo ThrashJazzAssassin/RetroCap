@@ -86,6 +86,7 @@ public:
 
     // Zero-copy commit pin/unpin helpers.
     CaptureExportBounds currentCaptureBounds() const noexcept;
+    CaptureExportBounds idleCaptureBounds(int step) const noexcept;
     const AudioRingBuffer& pinAudioForExport() noexcept;
     const MidiRingBuffer& pinMidiForExport() noexcept;
     void unpinExport() noexcept;

@@ -15,7 +15,8 @@ struct UiRect {
 };
 
 inline bool pointInRect(const UiRect& r, float x, float y) noexcept {
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    return r.right > r.left && r.bottom > r.top &&
+           x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
 enum class UiHitZone : int {
@@ -32,7 +33,9 @@ enum class UiHitZone : int {
     BtnLatch,
     BtnThru,
     BtnXFade,
-    BtnCommit,
+    BtnDragExport,
+    BtnBitwigCommit,
+    BtnBitwigToggle,
     StripMain,
     StripShiftRail
 };
@@ -57,10 +60,12 @@ struct UiLayout {
     UiRect btnLatch{};
     UiRect btnThru{};
     UiRect btnXFade{};
-    UiRect btnCommit{};
+    UiRect btnDragExport{};
+    UiRect btnBitwigCommit{};
+    UiRect btnBitwigToggle{};
 };
 
-inline UiLayout computeUiLayout(float dipW, float dipH) noexcept {
+inline UiLayout computeUiLayout(float dipW, float dipH, bool showBitwigCommit = false) noexcept {
     UiLayout l{};
     l.width = std::max(320.0f, dipW);
     l.height = std::max(140.0f, dipH);
@@ -69,7 +74,7 @@ inline UiLayout computeUiLayout(float dipW, float dipH) noexcept {
     constexpr float kPad = 8.0f;
     constexpr float kBtnH = 22.0f;
     constexpr float kBtnY = (kHeaderH - kBtnH) * 0.5f;
-    constexpr float kGap = 4.0f;
+    constexpr float kGap = 3.0f;
 
     l.headerRect = { 0.0f, 0.0f, l.width, kHeaderH };
     l.stripRect = { kPad, kHeaderH + 4.0f, l.width - kPad, l.height - kPad };
@@ -87,21 +92,26 @@ inline UiLayout computeUiLayout(float dipW, float dipH) noexcept {
         return r;
     };
 
-    l.btnCommit       = pushRight(78.0f);
+    l.btnBitwigToggle = pushRight(26.0f);
+    if (showBitwigCommit) {
+        l.btnBitwigCommit = pushRight(46.0f);
+    }
     rx -= 4.0f;
-    l.btnXFade        = pushRight(54.0f);
-    l.btnThru         = pushRight(42.0f);
-    l.btnLatch        = pushRight(46.0f);
-    l.btnMode         = pushRight(46.0f);
-    l.beatsSliderRect = pushRight(116.0f);
-    rx -= 8.0f;
-    l.btnCancel       = pushRight(50.0f);
-    l.btnPlayPause    = pushRight(34.0f);
-    l.btnDouble       = pushRight(30.0f);
-    l.btnHalve        = pushRight(30.0f);
-    l.btn4B           = pushRight(32.0f);
-    l.btn2B           = pushRight(32.0f);
-    l.btn1B           = pushRight(32.0f);
+    l.btnDragExport   = pushRight(64.0f);
+    rx -= 4.0f;
+    l.btnXFade        = pushRight(44.0f);
+    l.btnThru         = pushRight(36.0f);
+    l.btnLatch        = pushRight(40.0f);
+    l.btnMode         = pushRight(40.0f);
+    l.beatsSliderRect = pushRight(96.0f);
+    rx -= 4.0f;
+    l.btnCancel       = pushRight(44.0f);
+    l.btnPlayPause    = pushRight(28.0f);
+    l.btnDouble       = pushRight(26.0f);
+    l.btnHalve        = pushRight(26.0f);
+    l.btn4B           = pushRight(26.0f);
+    l.btn2B           = pushRight(26.0f);
+    l.btn1B           = pushRight(26.0f);
 
     return l;
 }
@@ -119,7 +129,9 @@ inline UiHitZone hitTestUiLayout(const UiLayout& layout, float dipX, float dipY)
     if (pointInRect(layout.btnLatch, dipX, dipY)) return UiHitZone::BtnLatch;
     if (pointInRect(layout.btnThru, dipX, dipY)) return UiHitZone::BtnThru;
     if (pointInRect(layout.btnXFade, dipX, dipY)) return UiHitZone::BtnXFade;
-    if (pointInRect(layout.btnCommit, dipX, dipY)) return UiHitZone::BtnCommit;
+    if (pointInRect(layout.btnDragExport, dipX, dipY)) return UiHitZone::BtnDragExport;
+    if (pointInRect(layout.btnBitwigCommit, dipX, dipY)) return UiHitZone::BtnBitwigCommit;
+    if (pointInRect(layout.btnBitwigToggle, dipX, dipY)) return UiHitZone::BtnBitwigToggle;
     if (pointInRect(layout.mainZoneRect, dipX, dipY)) return UiHitZone::StripMain;
     if (pointInRect(layout.shiftRailRect, dipX, dipY)) return UiHitZone::StripShiftRail;
     return UiHitZone::None;

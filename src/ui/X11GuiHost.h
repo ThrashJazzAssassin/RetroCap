@@ -18,7 +18,7 @@ class X11GuiHost {
 public:
     static constexpr uint32_t kDefaultWidth = 960;
     static constexpr uint32_t kDefaultHeight = 260;
-    static constexpr uint32_t kMinWidth = 660;
+    static constexpr uint32_t kMinWidth = 740;
     static constexpr uint32_t kMinHeight = 180;
 
     explicit X11GuiHost(RetroCapPlugin* plugin);
@@ -49,6 +49,8 @@ private:
     void onMouseUp() noexcept;
     void onDoubleClick(float dipX, float dipY) noexcept;
     void onMouseWheel(float dipX, float dipY, int delta) noexcept;
+    void tryLaunchOsDrag() noexcept;
+    void setDragFeedback(DragUiState state, int64_t durationMs) noexcept;
 
     RetroCapPlugin* plugin_ = nullptr;
     _XDisplay* display_ = nullptr;
@@ -71,9 +73,17 @@ private:
     bool dragStartedFromIdle_ = false;
     bool draggingShift_ = false;
     bool draggingBeats_ = false;
+    bool draggingExport_ = false;
+    bool dragThresholdMet_ = false;
+    bool dragExportLaunched_ = false;
+    uint64_t pendingDragSeq_ = 0;
+    uint64_t pendingClickSeq_ = 0;
     float dragStartX_ = 0.0f;
+    float dragStartY_ = 0.0f;
     double dragStartShiftBeats_ = 0.0;
     int dragLastStep_ = -1;
+    DragUiState dragUiState_ = DragUiState::Idle;
+    int64_t dragFeedbackUntilMs_ = 0;
 
     unsigned long lastClickTimeMs_ = 0;
     float lastClickX_ = 0.0f;

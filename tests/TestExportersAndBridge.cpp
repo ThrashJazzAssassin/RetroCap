@@ -23,6 +23,7 @@
 #include "io/JsonMini.h"
 #include "io/MidiFileWriter.h"
 #include "io/WavWriter.h"
+#include "ui/OsFileDrag.h"
 
 #include <atomic>
 #include <chrono>
@@ -549,6 +550,100 @@ RC_TEST(CaptureExporterMarginsAndInternalBarPlayStart) {
     RC_CHECK(fullSz >= marginSz && marginSz > loopSz);
 }
 
+RC_TEST(CaptureExporterExactIntegerBeatsForAcidChunk) {
+    TempDirGuard tmp("acid_int_beats");
+    constexpr double kSr = 48000.0;
+    constexpr double kBpm = 110.0;
+    // Feed 10.49 beats (non-integer) at 110 BPM, 48 kHz.
+    const int totalSamples = static_cast<int>(std::llround(beatsToSamples(10.49, kBpm, kSr)));
+    constexpr int kBlock = 512;
+
+    PreviewEngine eng;
+    eng.prepare(kSr, 30.0);
+
+    std::vector<float> inL(kBlock, 0.1f), inR(kBlock, -0.1f), outL(kBlock), outR(kBlock);
+    TransportInfo info{ kSr, kBpm, 4, 4, true, true, 0.0 };
+
+    for (int pos = 0; pos < totalSamples; pos += kBlock) {
+        const int n = std::min(kBlock, totalSamples - pos);
+        info.songPosBeats = samplesToBeats(static_cast<double>(pos), kBpm, kSr);
+        int numOut = 0;
+        eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), n,
+                         nullptr, 0, nullptr, 0, numOut);
+    }
+
+    eng.selectStep(kStep1Bar);
+    info.songPosBeats = samplesToBeats(static_cast<double>(totalSamples), kBpm, kSr);
+    int numOut = 0;
+    eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), kBlock,
+                     nullptr, 0, nullptr, 0, numOut);
+
+    const CaptureExportBounds bounds = eng.currentCaptureBounds();
+    RC_CHECK(bounds.valid);
+
+    const AudioRingBuffer& ar = eng.pinAudioForExport();
+    const MidiRingBuffer& mr = eng.pinMidiForExport();
+
+    ExportJob job{};
+    job.audioRing = &ar;
+    job.midiRing = &mr;
+    job.bounds = bounds;
+    job.sampleRate = kSr;
+    job.bpm = kBpm;
+    job.timeSigNum = 4;
+    job.timeSigDen = 4;
+    job.barBeats = 4.0;
+    job.exportAudio = true;
+    job.exportMidi = false;
+    job.marginMode = ExportMarginMode::Full;
+    job.wavFormat = WavFormat::Float32;
+    job.hostPlaying = true;
+    job.hostBeat = info.songPosBeats;
+    job.commitId = 1;
+
+    const ExportResult res = CaptureExporter::runJobSync(job, tmp.path.string());
+    eng.unpinExport();
+    RC_CHECK(res.success && res.hasAudio);
+
+    const std::vector<uint8_t> bytes = readFileBytes(res.audioPath);
+    RC_CHECK(bytes.size() > 44);
+
+    bool sawAcid = false, sawData = false;
+    uint32_t acidNumBeats = 0;
+    float acidBpm = 0.0f;
+    uint32_t dataBytes = 0;
+    uint16_t blockAlign = 8;
+
+    size_t pos = 12;
+    while (pos + 8 <= bytes.size()) {
+        const uint8_t* id = bytes.data() + pos;
+        const uint32_t size = readU32LE(bytes.data() + pos + 4);
+        const uint8_t* payload = bytes.data() + pos + 8;
+        if (pos + 8 + size > bytes.size()) {
+            break;
+        }
+        if (std::memcmp(id, "fmt ", 4) == 0 && size >= 16) {
+            blockAlign = readU16LE(payload + 12);
+        } else if (std::memcmp(id, "acid", 4) == 0 && size == 24) {
+            sawAcid = true;
+            acidNumBeats = readU32LE(payload + 12);
+            acidBpm = readF32LE(payload + 20);
+        } else if (std::memcmp(id, "data", 4) == 0) {
+            sawData = true;
+            dataBytes = size;
+        }
+        pos += 8 + size + (size & 1u);
+    }
+
+    RC_CHECK(sawAcid && sawData);
+    RC_CHECK(acidNumBeats >= 1u);
+    RC_EXPECT_NEAR(acidBpm, kBpm, 1e-2);
+    const double dataFrames = static_cast<double>(dataBytes) / static_cast<double>(blockAlign);
+    const double actualBeats = samplesToBeats(dataFrames, kBpm, kSr);
+    RC_EXPECT_NEAR(actualBeats, static_cast<double>(acidNumBeats), 1e-3);
+    RC_CHECK(res.loopStartBeats + res.loopLengthBeats <= static_cast<double>(acidNumBeats) + 1e-3);
+}
+
 RC_TEST(BitwigBridgeLoopbackIpcFullRoundTrip) {
     TempDirGuard tmp("bridge");
     const std::string token = "secret-token-123";
@@ -655,4 +750,336 @@ RC_TEST(BitwigBridgeLoopbackIpcFullRoundTrip) {
 
     client.stop();
     mock.stop();
+}
+
+RC_TEST(LoopOnlyDragExportExactLengthAndBakedSeamCrossfade) {
+    TempDirGuard tmp("drag_loop_only");
+    constexpr double kSr = 1000.0;
+    constexpr double kBpm = 120.0; // 1 beat = 500 frames, 1 bar = 2000 frames
+
+    // Write a 3-bar ring: loop = frames [2000..2250) (0.5 beat stutter, value 0.0),
+    // post-roll = frames [2250..2500) (value 1.0).
+    AudioRingBuffer ar;
+    ar.allocate(kSr, 10.0);
+    for (int64_t f = 0; f < 4000; ++f) {
+        const float v = (f >= 2250 && f < 2500) ? 1.0f : 0.0f;
+        ar.writeSample(f, v, v);
+    }
+    MidiRingBuffer mr;
+    mr.allocate(256);
+
+    // 1. Sub-beat stutter loop (0.5 beat = 250 frames): exact frame count, no acid chunk, baked crossfade.
+    {
+        CaptureExportBounds bounds{};
+        bounds.valid = true;
+        bounds.loopStartFrame = 2000;
+        bounds.loopLengthFrames = 250;
+        bounds.loopStartBeats = 4.0;
+        bounds.loopLengthBeats = 0.5;
+        bounds.step = 5; // "1/2" beat step (0.5 beat with beatsMultiplier = 4)
+
+        ExportJob job{};
+        job.audioRing = &ar;
+        job.midiRing = &mr;
+        job.bounds = bounds;
+        job.sampleRate = kSr;
+        job.bpm = kBpm;
+        job.timeSigNum = 4;
+        job.timeSigDen = 4;
+        job.barBeats = 4.0;
+        job.exportAudio = true;
+        job.exportMidi = false;
+        job.marginMode = ExportMarginMode::LoopOnly;
+        job.wavFormat = WavFormat::Float32;
+        job.purpose = ExportPurpose::DragDrop;
+        job.crossfadeMs = 20.0; // 20 samples @ 1 kHz
+        job.beatsMultiplier = 4;
+        job.commitId = 7;
+
+        const ExportResult res = CaptureExporter::runJobSync(job, tmp.path.string());
+        RC_CHECK(res.success && res.hasAudio);
+        RC_CHECK(res.purpose == ExportPurpose::DragDrop);
+        const std::string fname = std::filesystem::path(res.audioPath).filename().string();
+        RC_CHECK(fname.find("RetroCap_") == 0);
+        RC_CHECK(fname.find("120bpm") != std::string::npos);
+
+        const std::vector<uint8_t> bytes = readFileBytes(res.audioPath);
+        bool sawAcid = false, sawData = false;
+        uint32_t dataBytes = 0;
+        const uint8_t* dataPayload = nullptr;
+        size_t pos = 12;
+        while (pos + 8 <= bytes.size()) {
+            const uint8_t* id = bytes.data() + pos;
+            const uint32_t size = readU32LE(bytes.data() + pos + 4);
+            const uint8_t* payload = bytes.data() + pos + 8;
+            if (std::memcmp(id, "acid", 4) == 0) sawAcid = true;
+            if (std::memcmp(id, "data", 4) == 0) {
+                sawData = true;
+                dataBytes = size;
+                dataPayload = payload;
+            }
+            pos += 8 + size + (size & 1u);
+        }
+        RC_CHECK(!sawAcid);
+        RC_CHECK(sawData);
+        RC_CHECK(dataBytes == 250u * 8u); // exact 250 stereo float32 frames
+        if (dataPayload && dataBytes >= 8u * 25u) {
+            // Frame 0 blends loop[0]=0.0 (sin(0)=0) + postRoll[0]=1.0 (cos(0)=1) -> ~1.0.
+            RC_EXPECT_NEAR(readF32LE(dataPayload), 1.0, 1e-4);
+            // Frame 10 (halfway through 20-sample fade) -> cos(pi/4) ~= 0.7071.
+            RC_EXPECT_NEAR(readF32LE(dataPayload + 10 * 8), 0.70710678, 1e-4);
+            // Frame 25 (past crossfade) -> untouched loop sample 0.0.
+            RC_EXPECT_NEAR(readF32LE(dataPayload + 25 * 8), 0.0, 1e-6);
+        }
+    }
+
+    // 2. Exact 1-bar loop (4 beats = 2000 frames): acid chunk IS written.
+    {
+        CaptureExportBounds bounds{};
+        bounds.valid = true;
+        bounds.loopStartFrame = 0;
+        bounds.loopLengthFrames = 2000;
+        bounds.loopStartBeats = 0.0;
+        bounds.loopLengthBeats = 4.0;
+        bounds.step = kStep1Bar;
+
+        ExportJob job{};
+        job.audioRing = &ar;
+        job.midiRing = &mr;
+        job.bounds = bounds;
+        job.sampleRate = kSr;
+        job.bpm = kBpm;
+        job.timeSigNum = 4;
+        job.timeSigDen = 4;
+        job.barBeats = 4.0;
+        job.exportAudio = true;
+        job.exportMidi = false;
+        job.marginMode = ExportMarginMode::LoopOnly;
+        job.wavFormat = WavFormat::Float32;
+        job.purpose = ExportPurpose::DragDrop;
+        job.crossfadeMs = 0.0;
+        job.beatsMultiplier = 4;
+        job.commitId = 8;
+
+        const ExportResult res = CaptureExporter::runJobSync(job, tmp.path.string());
+        RC_CHECK(res.success && res.hasAudio);
+        const std::vector<uint8_t> bytes = readFileBytes(res.audioPath);
+        bool sawAcid = false, sawData = false;
+        uint32_t acidBeats = 0;
+        uint32_t dataBytes = 0;
+        size_t pos = 12;
+        while (pos + 8 <= bytes.size()) {
+            const uint8_t* id = bytes.data() + pos;
+            const uint32_t size = readU32LE(bytes.data() + pos + 4);
+            const uint8_t* payload = bytes.data() + pos + 8;
+            if (std::memcmp(id, "acid", 4) == 0) {
+                sawAcid = true;
+                acidBeats = readU32LE(payload + 12);
+            }
+            if (std::memcmp(id, "data", 4) == 0) {
+                sawData = true;
+                dataBytes = size;
+            }
+            pos += 8 + size + (size & 1u);
+        }
+        RC_CHECK(sawAcid && acidBeats == 4u);
+        RC_CHECK(sawData && dataBytes == 2000u * 8u);
+    }
+}
+
+RC_TEST(IdleCaptureBoundsExportsMostRecentLoop) {
+    constexpr double kSr = 1000.0;
+    constexpr double kBpm = 120.0; // 1 bar = 2000 frames
+    PreviewEngine eng;
+    eng.prepare(kSr, 16.0);
+
+    // Empty ring returns invalid bounds.
+    RC_CHECK(!eng.idleCaptureBounds(kStep1Bar).valid);
+
+    std::vector<float> inL(500, 0.2f), inR(500, -0.2f), outL(500), outR(500);
+    TransportInfo info{ kSr, kBpm, 4, 4, true, true, 0.0 };
+    for (int pos = 0; pos < 4000; pos += 500) {
+        info.songPosBeats = samplesToBeats(static_cast<double>(pos), kBpm, kSr);
+        int numOut = 0;
+        eng.processBlock(info, inL.data(), inR.data(), outL.data(), outR.data(), 500,
+                         nullptr, 0, nullptr, 0, numOut);
+    }
+
+    RC_CHECK(!eng.isActive());
+    const CaptureExportBounds b = eng.idleCaptureBounds(kStep1Bar);
+    RC_CHECK(b.valid);
+    RC_CHECK(b.loopLengthFrames == 2000);
+    RC_CHECK(b.loopStartFrame == 2000);
+    RC_CHECK(b.step == kStep1Bar);
+    RC_CHECK(!eng.isActive()); // must not start preview playback
+}
+
+RC_TEST(FormatFileUriListPercentEncodesPaths) {
+    const std::string linuxUris = formatFileUriList({ "/home/user/My Loops/RetroCap 1B_120bpm.wav" });
+    RC_CHECK(linuxUris == "file:///home/user/My%20Loops/RetroCap%201B_120bpm.wav\r\n");
+
+    const std::string winUris = formatFileUriList({ "C:\\Users\\Alice\\My Audio\\loop #1.mid" });
+    RC_CHECK(winUris == "file:///C:/Users/Alice/My%20Audio/loop%20%231.mid\r\n");
+}
+
+RC_TEST(BarAlignedDragExportRotatesAudioMidiAndWritesBextCue) {
+    TempDirGuard tmp("drag_bar_aligned");
+    constexpr double kSr = 1000.0;
+    constexpr double kBpm = 120.0; // 1 beat = 500 frames, 1 bar = 2000 frames
+
+    // 2-bar loop captured at hostBeat 110.0 -> [102.0 .. 110.0) (frames [1000 .. 5000)).
+    // First internal bar downbeat is hostBeat 104.0 -> offset = 2.0 beats = 1000 frames (frame 2000).
+    // Post-roll starts at frame 5000.
+    AudioRingBuffer ar;
+    ar.allocate(kSr, 16.0);
+    for (int64_t f = 0; f < 6000; ++f) {
+        float v = 0.0f;
+        if (f >= 1000 && f < 2000) v = 0.25f;      // pre-downbeat pickup
+        else if (f >= 2000 && f < 5000) v = 0.75f; // downbeat onward
+        else if (f >= 5000 && f < 5200) v = -0.5f; // post-roll
+        ar.writeSample(f, v, v);
+    }
+
+    MidiRingBuffer mr;
+    mr.allocate(256);
+    // Pre-downbeat note at relFrame 500..1000 (hostBeat 103.0..104.0) -> rotated [6240..7200] (Wait: 500 -> 3500 frames = 7.0 bt = 6720 ticks? Let's calculate!)
+    // rot = 1000 frames = 2.0 beats = 1920 ticks; loopLen = 4000 frames = 8.0 beats = 7680 ticks.
+    // 1) Pre-downbeat C3 (key 48): orig frame [1500..2000) -> origTick [480..960] -> rotated [6240..6720]
+    mr.push({ 1500, 3.0, 0x90, 48, 100 });
+    mr.push({ 2000, 4.0, 0x80, 48, 0 });
+    // 2) Exact downbeat C4 (key 60): orig frame [2000..2500) -> origTick [1920..2880] -> rotated [0..960]
+    mr.push({ 2000, 4.0, 0x90, 60, 110 });
+    mr.push({ 2500, 5.0, 0x80, 60, 0 });
+    // 3) 1-frame rounding jitter right before downbeat D4 (key 62): orig frame [1999..2500) -> origTick 1918 (diff=2 <= 4) -> snapped [0..960]
+    mr.push({ 1999, 3.998, 0x90, 62, 105 });
+    mr.push({ 2500, 5.0, 0x80, 62, 0 });
+    // 4) Genuine anticipation crossing downbeat E4 (key 64): orig frame [1750..2250) -> origTick [1440..2400] -> rotated [7200..7680]
+    mr.push({ 1750, 3.5, 0x90, 64, 95 });
+    mr.push({ 2250, 4.5, 0x80, 64, 0 });
+
+    CaptureExportBounds bounds{};
+    bounds.valid = true;
+    bounds.loopStartFrame = 1000;
+    bounds.loopLengthFrames = 4000;
+    bounds.loopStartBeats = 2.0;
+    bounds.loopLengthBeats = 8.0;
+    bounds.hostLoopStartBeat = 102.0;
+    bounds.playStartOffsetBeats = 2.0;
+    bounds.playStartBeats = 4.0;
+    bounds.step = kStep2Bars;
+
+    ExportJob job{};
+    job.audioRing = &ar;
+    job.midiRing = &mr;
+    job.bounds = bounds;
+    job.sampleRate = kSr;
+    job.bpm = kBpm;
+    job.timeSigNum = 4;
+    job.timeSigDen = 4;
+    job.barBeats = 4.0;
+    job.exportAudio = true;
+    job.exportMidi = true;
+    job.marginMode = ExportMarginMode::LoopOnly;
+    job.wavFormat = WavFormat::Float32;
+    job.purpose = ExportPurpose::DragDrop;
+    job.crossfadeMs = 20.0; // 20 samples @ 1 kHz
+    job.beatsMultiplier = 4;
+    job.rotateToDownbeat = true;
+    job.hostPlaying = true;
+    job.hostBeat = 110.0;
+    job.commitId = 99;
+
+    const ExportResult res = CaptureExporter::runJobSync(job, tmp.path.string());
+    RC_CHECK(res.success && res.hasAudio && res.hasMidi);
+    RC_EXPECT_NEAR(res.loopStartBeats, 0.0, 1e-6);
+    RC_EXPECT_NEAR(res.playStartOffsetBeats, 0.0, 1e-6);
+    RC_EXPECT_NEAR(res.playStartBeats, 0.0, 1e-6);
+
+    // Verify WAV chunks & rotated audio samples.
+    {
+        const std::vector<uint8_t> bytes = readFileBytes(res.audioPath);
+        bool sawBext = false, sawCue = false, sawAcid = false, sawData = false;
+        uint64_t bextTimeRef = 0;
+        uint32_t cueCount = 0, cueOffset = 999;
+        uint32_t acidBeats = 0;
+        uint32_t dataBytes = 0;
+        const uint8_t* dataPayload = nullptr;
+
+        size_t pos = 12;
+        while (pos + 8 <= bytes.size()) {
+            const uint8_t* id = bytes.data() + pos;
+            const uint32_t size = readU32LE(bytes.data() + pos + 4);
+            const uint8_t* payload = bytes.data() + pos + 8;
+            if (std::memcmp(id, "bext", 4) == 0 && size == 602) {
+                sawBext = true;
+                const uint32_t lo = readU32LE(payload + 338);
+                const uint32_t hi = readU32LE(payload + 342);
+                bextTimeRef = (static_cast<uint64_t>(hi) << 32) | lo;
+            } else if (std::memcmp(id, "cue ", 4) == 0 && size == 28) {
+                sawCue = true;
+                cueCount = readU32LE(payload);
+                cueOffset = readU32LE(payload + 24);
+            } else if (std::memcmp(id, "acid", 4) == 0 && size == 24) {
+                sawAcid = true;
+                acidBeats = readU32LE(payload + 12);
+            } else if (std::memcmp(id, "data", 4) == 0) {
+                sawData = true;
+                dataBytes = size;
+                dataPayload = payload;
+            }
+            pos += 8 + size + (size & 1u);
+        }
+
+        RC_CHECK(sawBext && bextTimeRef == 52000u); // hostBeat 104.0 @ 120 BPM, 1 kHz = 52000 frames
+        RC_CHECK(sawCue && cueCount == 1u && cueOffset == 0u);
+        RC_CHECK(sawAcid && acidBeats == 8u);
+        RC_CHECK(sawData && dataBytes == 4000u * 8u);
+        if (dataPayload && dataBytes == 4000u * 8u) {
+            // Frame 0 is now original frame 2000 (downbeat, 0.75).
+            RC_EXPECT_NEAR(readF32LE(dataPayload + 0 * 8), 0.75, 1e-6);
+            // Frame 2999 is original frame 4999 (end of capture, 0.75).
+            RC_EXPECT_NEAR(readF32LE(dataPayload + 2999 * 8), 0.75, 1e-6);
+            // Frame 3000 is original frame 1000 (capture start, 0.25) blended with post-roll (-0.5) at t=0 -> -0.5!
+            RC_EXPECT_NEAR(readF32LE(dataPayload + 3000 * 8), -0.5, 1e-4);
+            // Frame 3020 is original frame 1020 (past 20-sample fade) -> untouched 0.25.
+            RC_EXPECT_NEAR(readF32LE(dataPayload + 3020 * 8), 0.25, 1e-6);
+        }
+    }
+
+    // Verify rotated MIDI events.
+    {
+        const std::vector<uint8_t> bytes = readFileBytes(res.midiPath);
+        RC_CHECK(bytes.size() > 22);
+        size_t pos = 22;
+        uint64_t absTick = 0;
+        struct Ev { uint64_t tick; uint8_t status; uint8_t key; };
+        std::vector<Ev> evs;
+        while (pos < bytes.size()) {
+            absTick += readVLQ(bytes.data(), bytes.size(), pos);
+            const uint8_t status = bytes[pos++];
+            if (status == 0xFF) {
+                pos++; // metaType
+                const uint64_t metaLen = readVLQ(bytes.data(), bytes.size(), pos);
+                pos += static_cast<size_t>(metaLen);
+            } else {
+                const uint8_t d1 = bytes[pos++];
+                if ((status & 0xF0u) != 0xC0u && (status & 0xF0u) != 0xD0u) pos++;
+                evs.push_back({ absTick, status, d1 });
+            }
+        }
+
+        int on48 = -1, off48 = -1, on60 = -1, off60 = -1, on62 = -1, off62 = -1, on64 = -1, off64 = -1;
+        for (const Ev& e : evs) {
+            const bool isOn = (e.status & 0xF0u) == 0x90u;
+            if (e.key == 48) { if (isOn) on48 = static_cast<int>(e.tick); else off48 = static_cast<int>(e.tick); }
+            if (e.key == 60) { if (isOn) on60 = static_cast<int>(e.tick); else off60 = static_cast<int>(e.tick); }
+            if (e.key == 62) { if (isOn) on62 = static_cast<int>(e.tick); else off62 = static_cast<int>(e.tick); }
+            if (e.key == 64) { if (isOn) on64 = static_cast<int>(e.tick); else off64 = static_cast<int>(e.tick); }
+        }
+        RC_CHECK(evs.size() == 8);
+        RC_CHECK(on60 == 0 && off60 == 960);       // exact downbeat -> tick 0
+        RC_CHECK(on62 == 0 && off62 == 960);       // 2-tick jitter snapped cleanly to tick 0
+        RC_CHECK(on48 == 6720 && off48 == 7680);   // pre-downbeat rotated to end of loop (1.0 beat before end)
+        RC_CHECK(on64 == 7200 && off64 == 7680);   // anticipation rotated to end and clamped at loop end
+    }
 }
